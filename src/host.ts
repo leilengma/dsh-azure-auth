@@ -1,10 +1,107 @@
-import type {Context} from '@deepseek-ai/cordis';
-import {AZURE_AUTH_CONTRACT_VERSION, AZURE_AUTH_SERVICE, type AzureAuthService} from './contract.js';
+import type {Context, Volatile} from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/cordis-plugin-loader';
+import type {ConnectionFetchRoute} from '@deepseek-ai/dsh-client-connection';
+import type {} from '@deepseek-ai/dsh-settings';
+import z from '@deepseek-ai/schemastery';
+import {ChangeSuperseded, createAccount, SettingsUnavailable, type AccountSettings} from './account.js';
+import {validPathSetting} from './cli.js';
+import {AZURE_AUTH_SERVICE} from './contract.js';
+import {accountApi, accountMethods, type AccountAction, type AccountStatus} from './panel-state.js';
 
-export function apply(ctx: Context): void {
-  const service: AzureAuthService = {
-    contractVersion: AZURE_AUTH_CONTRACT_VERSION,
-    current: () => undefined,
+export const name = 'azure-auth';
+
+interface LiveConfig {
+  azPath: Volatile<string>;
+  connection: Volatile<AccountSettings['connection']>;
+}
+
+export const Config = z.object({
+  azPath: z.string().default('').volatile(),
+  connection: z.union(['first-use', 'enabled', 'disconnected']).default('first-use').volatile(),
+}) as unknown as z<LiveConfig>;
+
+class InvalidRequest extends Error {}
+
+function route(action: AccountAction, handle: (request: Request) => Promise<AccountStatus>): ConnectionFetchRoute {
+  return {
+    path: `${accountApi}/${action}`,
+    methods: [accountMethods[action]],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const headers = {'cache-control': 'no-store'};
+      try {
+        return Response.json(await handle(request), {headers});
+      } catch (error) {
+        const [status, code] = error instanceof InvalidRequest ? [400, 'invalid-request'] as const
+          : error instanceof ChangeSuperseded ? [409, 'change-superseded'] as const
+          : error instanceof SettingsUnavailable ? [503, 'settings-unavailable'] as const
+          : [500, 'request-failed'] as const;
+        return Response.json({error: code}, {status, headers});
+      }
+    },
   };
-  ctx.provide(AZURE_AUTH_SERVICE, service);
+}
+
+export function apply(ctx: Context, config: LiveConfig): void {
+  const entry = ctx.fiber.entry?.options.id;
+  const account = createAccount({
+    read: () => ({azPath: config.azPath.get() ?? '', connection: config.connection.get() ?? 'first-use'}),
+    writable: () => entry !== undefined && ctx.get('settings')?.writable === true,
+    async save(patch) {
+      const settings = ctx.get('settings');
+      if (!settings?.writable || entry === undefined) throw new SettingsUnavailable();
+      try {
+        await settings.update(entry, patch);
+      } catch {
+        throw new SettingsUnavailable();
+      }
+    },
+    changed: session => {
+      // All listeners are invoked, even if one throws. Do not let a Consumer block unload.
+      void ctx.parallel('azure-auth/connection-changed', session).catch(() => {
+        console.warn('Azure Account: a Consumer failed to handle the connection change.');
+      });
+    },
+  });
+
+  ctx.effect(() => {
+    account.recheck();
+    // CLI profiles can be edited by another process without any Harness event.
+    const timer = setInterval(account.recheck, 5_000);
+    return () => {
+      clearInterval(timer);
+      account.dispose();
+    };
+  }, 'azure-auth: Account lifetime');
+  ctx.provide(AZURE_AUTH_SERVICE, account.service);
+  ctx.on('loader/volatile-update', account.recheck);
+  // Cordis waits for dependent fibers before disposing our ordinary effects.
+  // Abort before notifying them, so even their teardown can await session work.
+  ctx.on('internal/status', fiber => {
+    if (fiber === ctx.fiber && !ctx.get(AZURE_AUTH_SERVICE)) account.dispose();
+  });
+
+  ctx.inject(['settings'], scope => {
+    scope.effect(() => scope.settings.configure({auto: false}, ctx.fiber), 'azure-auth: custom Account panel');
+  });
+  ctx.inject(['connection'], scope => {
+    scope.effect(() => {
+      const routes = [
+        route('status', account.status),
+        route('connect', () => account.change({kind: 'connect'})),
+        route('disconnect', () => account.change({kind: 'disconnect'})),
+        route('az-path', async request => {
+          const body: unknown = await request.json().catch(() => undefined);
+          if (!body || typeof body !== 'object' || !('azPath' in body) || !validPathSetting(body.azPath)) {
+            throw new InvalidRequest();
+          }
+          return account.change({kind: 'path', azPath: body.azPath});
+        }),
+      ];
+      const unregister = routes.map(route => scope.connection.fetch.register(route));
+      return async () => {
+        for (const dispose of unregister.reverse()) await dispose();
+      };
+    }, 'azure-auth: authenticated routes');
+  });
 }

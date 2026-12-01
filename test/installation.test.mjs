@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -47,7 +47,7 @@ async function pack(root, plugin, { providerPack, insertProvider = false, releas
     },
     files: ['host.mjs', 'client.js', 'cordis.patch.yml'],
     dependencies: isProvider ? { '@deepseek-ai/schemastery': '3.19.0' } : { [provider.name]: `file:${providerPack}` },
-    ...(releaseConsumer && { devDependencies: { '@deepseek-ai/cordis': '4.1.0', '@types/node': '22.19.1' } }),
+    ...(releaseConsumer && { devDependencies: { '@deepseek-ai/cordis': '4.1.0', '@deepseek-ai/cordis-plugin-loader': '1.1.0', '@types/node': '22.19.1' } }),
   }))
   const entries = insertProvider ? [provider, plugin] : [plugin]
   await writeFile(join(dir, 'cordis.patch.yml'), '- insert:\n' + entries.map(({ id, name }) =>
@@ -57,8 +57,8 @@ async function pack(root, plugin, { providerPack, insertProvider = false, releas
     await copyFile(fixture('release-contract.mjs'), join(dir, 'release-contract.mjs'))
     run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: dir })
     run(process.execPath, ['release-contract.mjs'], { cwd: dir })
-    run(process.execPath, [join(projectDir, 'node_modules/typescript/bin/tsc'),
-      '--strict', '--module', 'nodenext', '--target', 'es2022', 'host.mts'], { cwd: dir })
+    execFileSync(process.execPath, [join(projectDir, 'node_modules/typescript/bin/tsc'),
+      '--strict', '--module', 'nodenext', '--target', 'es2022', 'host.mts'], { cwd: dir, env, timeout: 60_000, stdio: 'inherit' })
   } else {
     await copyFile(fixture(isProvider ? 'provider.mjs' : 'consumer.mjs'), join(dir, 'host.mjs'))
   }
@@ -79,13 +79,13 @@ async function waitFor(description, check) {
   assert.fail(description)
 }
 
-async function profile(t, root, browser, name) {
+async function profile(t, root, browser, name, extraEnv = {}) {
   const home = join(root, name)
   const workspace = join(home, 'workspace')
   const profileDir = join(home, 'profiles', 'web')
   const patch = join(profileDir, 'cordis.patch.yml')
   const log = join(home, 'events.jsonl')
-  const bootEnv = { ...env, DSH_HOME: home, AZURE_AUTH_SPIKE_LOG: log }
+  const bootEnv = { ...env, ...extraEnv, DSH_HOME: home, AZURE_AUTH_SPIKE_LOG: log }
   await mkdir(workspace, { recursive: true })
   await writeFile(log, '')
   let server, context
@@ -142,6 +142,7 @@ async function profile(t, root, browser, name) {
   }
 
   return {
+    home,
     install: pack => profileCommand('add', pack),
     remove: plugin => profileCommand('remove', plugin.name),
     async prepare() {
@@ -197,7 +198,7 @@ async function verifyPanelsAndService(profile, page, consumers, label, previousI
   })
 }
 
-test('packed release candidate loads without Foundry and serves a v1 Consumer', async t => {
+test('packed release candidate connects one Azure account for two v1 Consumers', async t => {
   const root = await mkdtemp(join(tmpdir(), 'azure-auth-release-'))
   let browser
   t.after(async () => {
@@ -206,26 +207,192 @@ test('packed release candidate loads without Foundry and serves a v1 Consumer', 
   const providerFilename = JSON.parse(run('npm', ['pack', '--json', '--pack-destination', root], { cwd: projectDir }))[0].filename
   const providerPack = join(root, providerFilename)
   browser = await chromium.launch(chromiumBin ? { executablePath: chromiumBin } : { channel: 'chrome' })
-  const p = await profile(t, root, browser, 'release')
+  const fallback = join(root, 'az')
+  const cli = join(root, 'trusted-az')
+  const fakeAccount = join(root, 'account.json')
+  const cliLog = join(root, 'cli.jsonl')
+  for (const executable of [fallback, cli]) {
+    await copyFile(fixture('fake-az.mjs'), executable)
+    // Extensionless fixtures run as ESM because their imports are detected by Node 22.
+    await chmod(executable, 0o700)
+  }
+  await writeFile(cliLog, '')
+  const account = (name, subscription = 'private-subscription', slow) =>
+    writeFile(fakeAccount, JSON.stringify({name, subscription, slow, id: 'private-tenant'}))
+  await account('private-primary@example.invalid')
+  const commands = async () => (await readFile(cliLog, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const p = await profile(t, root, browser, 'release', {
+    PATH: `${root}:${env.PATH}`, AZURE_AUTH_FAKE_LOG: cliLog, AZURE_AUTH_FAKE_ACCOUNT: fakeAccount,
+    AZURE_AUTH_FAILING_CONSUMER: consumerA.id,
+  })
+  const button = (page, name) => page.getByRole('button', {name, exact: true})
+  const panelState = (page, connected) => page.getByText(`Azure account ${connected ? 'connected' : 'not connected'}.`, {exact: true}).waitFor()
+  const api = (page, action) => page.evaluate(async action => {
+    const response = await fetch(`/api/azure-auth/${action}`, {method: action === 'status' ? 'GET' : 'POST'})
+    return {status: response.status, text: await response.text()}
+  }, action)
+  async function sharedSession(previous) {
+    return waitFor('both Consumers must see the same new session', async () => {
+      const rows = await p.journal()
+      const ids = [consumerA, consumerB].map(({id}) => rows.filter(row => row.consumer === id
+        && ['connection-changed', 'release-consumer'].includes(row.event)).at(-1)?.sessionId)
+      return ids[0] && ids[0] === ids[1] && ids[0] !== previous && ids[0]
+    })
+  }
+  async function ended(sessionId, nextId) {
+    await waitFor('both Consumers must abort the ended session', async () => {
+      const rows = await p.journal()
+      return [consumerA, consumerB].every(({id}) => {
+        const end = rows.findIndex(row => row.event === 'session-ended'
+          && row.consumer === id && row.sessionId === sessionId && row.currentId === nextId)
+        return end >= 0 && rows.slice(end + 1).some(row => row.event === 'connection-changed'
+          && row.consumer === id && row.sessionId === nextId && row.currentMatches)
+      })
+    })
+  }
   try {
     p.install(providerPack)
     await p.prepare()
     assert.deepEqual((await p.entries()).entries, ['- id: azure-auth'])
     const page = await p.start()
     await open(page, provider)
-    await page.getByText('Azure account not connected.', { exact: true }).waitFor()
+    await panelState(page, false)
+    await button(page, 'Connect').waitFor()
+    await page.getByText(/Selected CLI:/).waitFor()
+    await page.getByText('Disconnect ends the connection for every Consumer. It does not sign you out of Azure CLI or change your default subscription.').waitFor()
+    const unavailableStatus = '**/api/azure-auth/status'
+    await page.route(unavailableStatus, route => route.fulfill({status: 503, json: {error: 'settings-unavailable'}}))
+    await button(page, 'Check Azure CLI').click()
+    await page.getByRole('alert').filter({hasText: /check that the Harness profile is writable/i}).waitFor()
+    assert.equal(await button(page, 'Connect').isDisabled(), true)
+    await page.unroute(unavailableStatus)
+    await button(page, 'Check Azure CLI').click()
+    await page.getByText(/Selected CLI:/).waitFor()
+    await account(undefined)
+    await button(page, 'Check Azure CLI').click()
+    await page.getByText(/Azure CLI is signed out/).waitFor()
+    await account('private-primary@example.invalid')
+    await panelState(page, false)
+    const beforeInvalid = (await commands()).length
+    const unauthorized = await fetch(new URL('/api/azure-auth/connect', page.url()), {method: 'POST'})
+    assert.equal(unauthorized.status, 401)
+    const pathInput = page.getByLabel('Azure CLI executable path')
+    await pathInput.fill(join(p.home, 'missing-az'))
+    await page.getByRole('button', { name: 'Save path' }).click()
+    await page.getByText(/configured Azure CLI path is not executable/).waitFor()
+    assert.equal(await button(page, 'Connect').isDisabled(), true)
+    assert.equal((await commands()).length, beforeInvalid, 'invalid explicit path never falls back')
     await p.stop()
 
-    const consumerPack = await pack(root, consumerA, { providerPack, releaseConsumer: true })
-    p.install(consumerPack)
-    assert.deepEqual((await p.entries()).entries.sort(), ['- id: azure-auth', '- id: consumer-a'])
-    const withConsumer = await p.start()
-    await open(withConsumer, consumerA)
-    await withConsumer.getByRole('button', { name: 'Open Azure Account', exact: true }).click()
-    await heading(withConsumer, provider).waitFor()
-    const report = await waitFor('Consumer did not detect the provider', async () =>
-      (await p.journal()).find(row => row.event === 'release-consumer'))
-    assert.deepEqual(report, { event: 'release-consumer', version: 1, state: 'disconnected' })
+    for (const consumer of [consumerA, consumerB]) {
+      p.install(await pack(root, consumer, { providerPack, releaseConsumer: true }))
+    }
+    assert.deepEqual((await p.entries()).entries.sort(), ['- id: azure-auth', '- id: consumer-a', '- id: consumer-b'])
+    let connectedPage = await p.start()
+    await open(connectedPage, consumerA)
+    await button(connectedPage, 'Open Azure Account').click()
+    await heading(connectedPage, provider).waitFor()
+    await panelState(connectedPage, false)
+    const reports = await waitFor('Consumers did not detect the provider', async () => {
+      const rows = (await p.journal()).filter(row => row.event === 'release-consumer')
+      return rows.length === 2 && rows
+    })
+    assert.deepEqual(reports.sort((a, b) => a.consumer.localeCompare(b.consumer)), [consumerA, consumerB].map(({id}) =>
+      ({event: 'release-consumer', consumer: id, version: 1, state: 'disconnected'})))
+    await connectedPage.getByLabel('Azure CLI executable path').fill(cli)
+    await button(connectedPage, 'Save path').click()
+    await button(connectedPage, 'Connect').click()
+    await panelState(connectedPage, true)
+    const primary = await sharedSession()
+    assert.match(primary, /^[0-9a-f-]{36}$/)
+    const status = await api(connectedPage, 'status')
+    assert.equal(status.status, 200)
+    assert.doesNotMatch(status.text, /private-|sessionId|identity/)
+    assert.match(await p.patch(), /connection: enabled/)
+    assert.match(await p.patch(), /azPath: .*trusted-az/)
+
+    await account('private-primary@example.invalid', 'different-default')
+    await api(connectedPage, 'status')
+    assert.equal(await sharedSession(), primary, 'a default subscription change is not an account switch')
+
+    await account('private-secondary@example.invalid')
+    const secondary = await sharedSession(primary) // No browser recheck is needed for an external account switch.
+    await ended(primary, secondary)
+    await account(undefined)
+    await ended(secondary)
+    await button(connectedPage, 'Check Azure CLI').click()
+    await connectedPage.getByText(/Azure CLI is signed out/).waitFor()
+    await account('private-primary@example.invalid')
+    await button(connectedPage, 'Connect').click()
+    await panelState(connectedPage, true)
+    const reconnected = await sharedSession(secondary)
+
+    await connectedPage.getByLabel('Azure CLI executable path').fill(fallback)
+    await button(connectedPage, 'Save path').click()
+    await panelState(connectedPage, false)
+    await ended(reconnected)
+    await button(connectedPage, 'Connect').click()
+    await panelState(connectedPage, true)
+    const beforeUnload = await sharedSession(reconnected)
+    await p.setProviderEnabled(false)
+    await ended(beforeUnload)
+    await nav(connectedPage, provider).waitFor({state: 'hidden'})
+    await p.setProviderEnabled(true)
+    await open(connectedPage, provider)
+    await panelState(connectedPage, true)
+    const reloaded = await sharedSession(beforeUnload)
+
+    // Restart must not publish the saved intent before verifying the saved executable.
+    await p.stop()
+    await rename(fallback, `${fallback}.hidden`)
+    connectedPage = await p.start()
+    await open(connectedPage, provider)
+    await connectedPage.getByText(/configured Azure CLI path is not executable/).waitFor()
+    assert.ok(!(await p.journal()).some(row => row.sessionId), 'no session for an unavailable persisted executable')
+    await rename(`${fallback}.hidden`, fallback)
+    await button(connectedPage, 'Check Azure CLI').click()
+    await panelState(connectedPage, true)
+    const restarted = await sharedSession(reloaded)
+
+    // Disconnect while a status verification is waiting on the old CLI account.
+    const gate = join(root, 'finish-slow-cli')
+    const marker = join(root, 'slow-cli-child-finished')
+    await account('late-result@example.invalid', 'private-subscription', {gate, marker})
+    const previousCommands = (await commands()).length
+    const outstanding = api(connectedPage, 'status')
+    const slow = await waitFor('old CLI verification did not start', async () =>
+      (await commands()).slice(previousCommands).find(row => row.args[0] === 'account'))
+    const beforeConnect = (await commands()).length
+    const pendingConnect = api(connectedPage, 'connect')
+    await waitFor('concurrent Connect did not start verifying the account', async () =>
+      (await commands()).slice(beforeConnect).some(row => row.args[0] === 'account'))
+    await account('private-primary@example.invalid')
+    await button(connectedPage, 'Disconnect').click()
+    await panelState(connectedPage, false)
+    await ended(restarted)
+    assert.equal(JSON.parse((await outstanding).text).connected, false)
+    assert.deepEqual(await pendingConnect, {status: 409, text: '{"error":"change-superseded"}'})
+    await waitFor('old CLI work was not terminated', () => {
+      try { process.kill(slow.pid, 0); return false } catch (error) { return error.code === 'ESRCH' }
+    })
+    await writeFile(gate, '')
+    await delay(300)
+    await assert.rejects(readFile(marker), {code: 'ENOENT'}, 'the old CLI launcher child was also stopped')
+    const events = (await p.journal()).filter(row => row.event === 'connection-changed')
+    assert.ok(events.every(row => row.currentMatches), 'events reflect current()')
+    assert.ok(events.filter(row => row.sessionId).every(row =>
+      JSON.stringify(row.fields) === JSON.stringify(['getToken', 'id', 'invalidateToken', 'inventory', 'signal'])))
+    for (const {id} of [consumerA, consumerB]) {
+      assert.deepEqual(events.filter(row => row.consumer === id && row.sessionId).map(row => row.sessionId), [restarted],
+        'the slow account result cannot revive the connection')
+    }
+    assert.match(await p.patch(), /connection: disconnected/)
+    assert.ok((await commands()).every(row => row.args[0] === '--version' || row.args.slice(0, 2).join(' ') === 'account show'))
+    await p.stop()
+    connectedPage = await p.start()
+    await open(connectedPage, provider)
+    await panelState(connectedPage, false)
+    assert.ok(!(await p.journal()).some(row => row.sessionId), 'Disconnect persists across restart')
   } finally {
     await p.stop()
   }
