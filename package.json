@@ -1,0 +1,9 @@
+{
+  "name": "dsh-azure-auth-installation-spike",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": { "test": "node --test test/installation.test.mjs" },
+  "devDependencies": { "playwright-core": "1.65.1" }
+}
