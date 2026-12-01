@@ -1,5 +1,5 @@
 # dsh-azure-auth
-Azure Account settings plugin for DeepSeek Harness. The current release candidate is **disconnected only**: it loads the panel and exposes the v1 Auth service, but does not invoke Azure CLI, sign in, or issue tokens.
+Azure Account settings plugin for DeepSeek Harness. Connect an account already signed in to Azure CLI and share one session across Consumers in the same profile. Interactive sign-in, tenant inventory, and token acquisition are not yet available.
 
 - [Plugin communication and TypeScript contract (v1)](docs/contract.md)
 - [Implementation plan and acceptance tests](docs/specs/azure-auth-plugin.md)
@@ -7,7 +7,7 @@ Azure Account settings plugin for DeepSeek Harness. The current release candidat
 - [Why a separate plugin?](docs/adr/0001-shared-azure-connection-plugin.md)
 - [Glossary](GLOSSARY.md)
 
-## Build and install the disconnected release candidate
+## Build and install the local release candidate
 
 With Node 22.18+ and Harness `0.2.2-rc.5`, run from this checkout:
 
@@ -20,7 +20,15 @@ dsh plugin --profile web add "$PWD/dsh-azure-auth-0.1.0-rc.1.tgz" -w
 dsh web
 ```
 
-Open **Azure Account**. It reports **Azure account not connected**. This tarball is a local integration artifact, not a registry release.
+This tarball is a local integration artifact, not a registry release.
+
+## Connect an existing Azure CLI account
+
+Open **Azure Account**. Leave the path blank to search absolute entries in `PATH` and common locations on the Harness host, or **Save path** with an absolute path to a trusted, directly executable Azure CLI on macOS or Linux. An invalid explicit path never falls back. This setting controls which executable runs on the host: only grant access to this Harness profile to people you trust to choose what runs there.
+
+Click **Connect** to verify the CLI's selected Azure public-cloud user account. If the CLI is signed out, sign in using Azure CLI on the Harness host, then try again. **Check Azure CLI** rechecks the account without starting sign-in. Only the path and connection intent are saved; on restart the plugin verifies the configured CLI again before exposing a session. Existing bridge settings are not migrated.
+
+**Disconnect** ends the connection for every Consumer but does not sign you out of Azure CLI or change your default subscription. Saving a different path also ends the connection; click **Connect** to use the new path.
 
 ## Develop a Consumer against the tarball
 
@@ -33,8 +41,8 @@ npm install -D @deepseek-ai/cordis@4.1.0
 
 Keep the `file:` dependency absolute in the Consumer's `package.json` before packing. `npm install /absolute/path/to/the.tgz` alone saves a relative path, which won't resolve from the installed Harness profile.
 
-Import only `dsh-azure-auth/contract`. The [standalone Consumer fixture](test/fixtures/release-consumer.mts) demonstrates typed service injection and event listeners; it is a smoke test, not an example of the [Consumer status UI](docs/contract.md#6-compatibility). Inside an injecting fiber, check `contractVersion` before subscribing to events or using `current()`; the release candidate returns `undefined`. Use `isAzureAuthError` for known structured errors, not `instanceof`.
+Import only `dsh-azure-auth/contract`. The [standalone Consumer fixture](test/fixtures/release-consumer.mts) demonstrates typed service injection and event listeners; it is a smoke test, not an example of the [Consumer status UI](docs/contract.md#6-compatibility). Inside an injecting fiber, check `contractVersion` before subscribing to events or using `current()`. The release candidate returns `undefined` until a connection is verified and does not yet provide inventory or tokens. Use `isAzureAuthError` for known structured errors, not `instanceof`.
 
 For an installed bridge smoke test, add the packed Consumer to the **same profile** as Azure Account (`dsh plugin --profile web add /absolute/path/to/consumer.tgz -w`). The Consumer's npm dependency does not replace the direct profile install. Only the provider's bundle inserts `azure-auth`, and the Consumer's bundle inserts only itself. Keep both local tarballs available during local installation; replace the local dependency reference with a distributable one before releasing the bridge.
 
-Run `npm run test:release` in this repo to pack and install both artifacts from scratch and verify the disconnected state through the Consumer. The test needs `dsh` and Chrome; set `DSH_BIN` or `CHROMIUM_BIN` to override the executables. `npm test` also runs the earlier, synthetic [installation spike](docs/installation-spike.md).
+Run `npm run test:release` to pack and install the provider with two Consumers and verify the connection lifecycle against a fake Azure CLI. The test needs `dsh` and Chrome; set `DSH_BIN` or `CHROMIUM_BIN` to override the executables. `npm test` also runs the earlier, synthetic [installation spike](docs/installation-spike.md).

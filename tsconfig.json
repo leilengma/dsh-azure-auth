@@ -4,7 +4,7 @@
     "module": "NodeNext",
     "strict": true,
     "verbatimModuleSyntax": true,
-    "types": [],
+    "types": ["node"],
     "noEmit": true
   },
   "include": ["src/**/*.ts"]

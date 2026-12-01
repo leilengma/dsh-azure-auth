@@ -1,6 +1,6 @@
 # Azure Auth contract (v1)
 
-**Status:** v1 TypeScript surface available in the disconnected release candidate; connected behavior below is specified but not yet implemented · **Owner:** `dsh-azure-auth` · **First Consumer:** `dsh-foundry-bridge`
+**Status:** v1 TypeScript surface and existing-CLI connection lifecycle available in the local release candidate; sign-in, inventory, tokens, and tenant recovery are specified below but not yet implemented · **Owner:** `dsh-azure-auth` · **First Consumer:** `dsh-foundry-bridge`
 **Decisions:** [ADR-0001](adr/0001-shared-azure-connection-plugin.md) · **Terms:** [GLOSSARY](../GLOSSARY.md)
 
 This document defines how a **Consumer** plugin gets Azure credentials from `dsh-azure-auth`. It is the only interface between the plugins. Anything not written here is internal to `dsh-azure-auth` and can change without notice.
