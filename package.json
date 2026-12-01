@@ -24,7 +24,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test test/installation.test.mjs",
     "test:release": "node --test --test-name-pattern='packed release candidate' test/installation.test.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run typecheck && npm run build"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.1.0",

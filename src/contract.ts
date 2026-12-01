@@ -65,11 +65,18 @@ export interface AzureAuthError extends Error {
 /** Recognizes v1 errors structurally, including errors from another plugin or realm. */
 export function isAzureAuthError(error: unknown): error is AzureAuthError {
   if (typeof error !== 'object' || error === null) return false;
-  return 'name' in error && error.name === 'AzureAuthError'
-    && 'message' in error && typeof error.message === 'string'
-    && 'code' in error && azureAuthErrorCodes.some(code => code === error.code)
-    && (!('tenantId' in error) || error.tenantId === undefined || typeof error.tenantId === 'string')
-    && (!('stack' in error) || error.stack === undefined || typeof error.stack === 'string');
+  try {
+    const fields: Partial<Record<keyof AzureAuthError, unknown>> = error;
+    const {name, message, code, tenantId, stack} = fields;
+    return name === 'AzureAuthError'
+      && typeof message === 'string'
+      && azureAuthErrorCodes.some(known => known === code)
+      && (tenantId === undefined || typeof tenantId === 'string')
+      && (stack === undefined || typeof stack === 'string');
+  } catch {
+    // Unknown thrown values can have getters or proxy traps that throw.
+    return false;
+  }
 }
 
 // Keep browser consumers independent of Cordis at runtime (the import above is type-only).

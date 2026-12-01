@@ -20,7 +20,8 @@ try {
   assert.equal(foreignError instanceof Error, false)
   assert.equal(isAzureAuthError(foreignError), true)
   assert.equal(isAzureAuthError({ name: 'AzureAuthError', message: 'Not signed in', code: 'signed-out' }), true)
-  for (const invalid of [null, new Error('Failure'), { ...foreignError, message: 'Failure', code: 'unknown' },
+  const throwingError = { name: 'AzureAuthError', message: 'Failure', get code() { throw new Error('Unreadable') } }
+  for (const invalid of [null, throwingError, new Error('Failure'), { ...foreignError, message: 'Failure', code: 'unknown' },
     { name: 'AzureAuthError', code: 'signed-out' }, { ...foreignError, message: 'Failure', tenantId: 1 }]) {
     assert.equal(isAzureAuthError(invalid), false)
   }
