@@ -1,6 +1,6 @@
 # Build the Azure Account plugin
 
-**Status:** T0 complete; ready for provider implementation. **Normative interface:** [Azure Auth v1](../contract.md). **Decision:** [one connection per profile](../adr/0001-shared-azure-connection-plugin.md).
+**Status:** T0 and T1 complete; the release candidate is disconnected only. **Normative interface:** [Azure Auth v1](../contract.md). **Decision:** [one connection per profile](../adr/0001-shared-azure-connection-plugin.md).
 
 **Outcome:** A user installs Azure Account and a Consumer into the same Harness profile, opens **Azure Account** in Harness settings, connects once, and can use that connection from any compatible Consumer. The provider works without Foundry installed. It does not discover models or call Foundry. There is no migration of unpublished bridge credentials or settings.
 
@@ -12,7 +12,7 @@
 
 ### T1: Publishable skeleton and contract
 
-Create host and client entry points, the bundle patch and the `./contract` package export. Implement the types, constants, structural error guard and Cordis augmentation in the contract. Compile a separate Consumer fixture against the **packed** artifact; importing the contract must not load host code. Build the client without Node dependencies. Use local packed artifacts for integration until a distributable dependency reference exists; record the chosen registry release or immutable, installable Git reference before releasing the bridge.
+The [local release candidate](../../README.md#build-and-install-the-disconnected-release-candidate) packs the host, browser client, single-entry bundle patch and `./contract` export. The standalone Consumer fixture compiles against the **packed** artifact and detects the v1 service with no current session in an installed Harness. The contract test asserts that its export loads with no runtime imports and recognizes cross-realm errors structurally. Use local packed artifacts for integration until a distributable dependency reference exists; record the chosen registry release or immutable, installable Git reference before releasing the bridge.
 
 ### T2: Move the account lifecycle behind the service
 

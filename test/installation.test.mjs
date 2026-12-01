@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 
 const dsh = process.env.DSH_BIN ?? 'dsh'
@@ -16,6 +17,7 @@ const consumerB = { name: 'dsh-azure-auth-spike-b', id: 'consumer-b', label: 'Co
 const savedLabel = 'saved-spike-setting'
 const workspacePatch = '- id: workspace-controller\n  config:\n    documentsDirectory: '
 const fixture = file => new URL(`fixtures/${file}`, import.meta.url)
+const projectDir = fileURLToPath(new URL('../', import.meta.url))
 
 const inheritedEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(?:DSH_|AZURE_|DEEPSEEK_|npm_config_|NODE_OPTIONS$)/i.test(key)))
@@ -30,7 +32,7 @@ function run(command, args, options) {
   return execFileSync(command, args, { env, encoding: 'utf8', timeout: 60_000, ...options }).trim()
 }
 
-async function pack(root, plugin, { providerPack, insertProvider = false } = {}) {
+async function pack(root, plugin, { providerPack, insertProvider = false, releaseConsumer = false } = {}) {
   const dir = join(root, `${plugin.id}-${insertProvider ? 'auto' : 'direct'}`)
   await mkdir(dir)
   const isProvider = plugin === provider
@@ -43,12 +45,23 @@ async function pack(root, plugin, { providerPack, insertProvider = false } = {})
       bundle: { patch: './cordis.patch.yml' },
       client: { platform: 'web', inject: ['@deepseek-ai/dsh-client-ui-renderer'] },
     },
+    files: ['host.mjs', 'client.js', 'cordis.patch.yml'],
     dependencies: isProvider ? { '@deepseek-ai/schemastery': '3.19.0' } : { [provider.name]: `file:${providerPack}` },
+    ...(releaseConsumer && { devDependencies: { '@deepseek-ai/cordis': '4.1.0', '@types/node': '22.19.1' } }),
   }))
   const entries = insertProvider ? [provider, plugin] : [plugin]
   await writeFile(join(dir, 'cordis.patch.yml'), '- insert:\n' + entries.map(({ id, name }) =>
     `    - id: ${id}\n      name: ${name}\n`).join(''))
-  await copyFile(fixture(isProvider ? 'provider.mjs' : 'consumer.mjs'), join(dir, 'host.mjs'))
+  if (releaseConsumer) {
+    await copyFile(fixture('release-consumer.mts'), join(dir, 'host.mts'))
+    await copyFile(fixture('release-contract.mjs'), join(dir, 'release-contract.mjs'))
+    run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: dir })
+    run(process.execPath, ['release-contract.mjs'], { cwd: dir })
+    run(process.execPath, [join(projectDir, 'node_modules/typescript/bin/tsc'),
+      '--strict', '--module', 'nodenext', '--target', 'es2022', 'host.mts'], { cwd: dir })
+  } else {
+    await copyFile(fixture(isProvider ? 'provider.mjs' : 'consumer.mjs'), join(dir, 'host.mjs'))
+  }
   const client = (await readFile(fixture('client.js'), 'utf8'))
     .replace('__PACKAGE__', plugin.name).replace('__ENTRY__', plugin.id).replace('__PANEL__', plugin.label)
   await writeFile(join(dir, 'client.js'), client)
@@ -183,6 +196,40 @@ async function verifyPanelsAndService(profile, page, consumers, label, previousI
       row.event === 'work' && row.instance === instance && row.consumer === consumer.id && row.label === label))) return instance
   })
 }
+
+test('packed release candidate loads without Foundry and serves a v1 Consumer', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'azure-auth-release-'))
+  let browser
+  t.after(async () => {
+    try { await browser?.close() } finally { await rm(root, { force: true, recursive: true }) }
+  })
+  const providerFilename = JSON.parse(run('npm', ['pack', '--json', '--pack-destination', root], { cwd: projectDir }))[0].filename
+  const providerPack = join(root, providerFilename)
+  browser = await chromium.launch(chromiumBin ? { executablePath: chromiumBin } : { channel: 'chrome' })
+  const p = await profile(t, root, browser, 'release')
+  try {
+    p.install(providerPack)
+    await p.prepare()
+    assert.deepEqual((await p.entries()).entries, ['- id: azure-auth'])
+    const page = await p.start()
+    await open(page, provider)
+    await page.getByText('Azure account not connected.', { exact: true }).waitFor()
+    await p.stop()
+
+    const consumerPack = await pack(root, consumerA, { providerPack, releaseConsumer: true })
+    p.install(consumerPack)
+    assert.deepEqual((await p.entries()).entries.sort(), ['- id: azure-auth', '- id: consumer-a'])
+    const withConsumer = await p.start()
+    await open(withConsumer, consumerA)
+    await withConsumer.getByRole('button', { name: 'Open Azure Account', exact: true }).click()
+    await heading(withConsumer, provider).waitFor()
+    const report = await waitFor('Consumer did not detect the provider', async () =>
+      (await p.journal()).find(row => row.event === 'release-consumer'))
+    assert.deepEqual(report, { event: 'release-consumer', version: 1, state: 'disconnected' })
+  } finally {
+    await p.stop()
+  }
+})
 
 test('packed Harness installation matrix', async t => {
   const root = await mkdtemp(join(tmpdir(), 'azure-auth-installation-'))

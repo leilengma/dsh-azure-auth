@@ -1,5 +1,5 @@
 # dsh-azure-auth
-Proposed Azure Account settings plugin for DeepSeek Harness. It owns one Azure CLI connection per Harness profile; other host plugins request tenant-scoped tokens without implementing sign-in.
+Azure Account settings plugin for DeepSeek Harness. The current release candidate is **disconnected only**: it loads the panel and exposes the v1 Auth service, but does not invoke Azure CLI, sign in, or issue tokens.
 
 - [Plugin communication and TypeScript contract (v1)](docs/contract.md)
 - [Implementation plan and acceptance tests](docs/specs/azure-auth-plugin.md)
@@ -7,14 +7,32 @@ Proposed Azure Account settings plugin for DeepSeek Harness. It owns one Azure C
 - [Why a separate plugin?](docs/adr/0001-shared-azure-connection-plugin.md)
 - [Glossary](GLOSSARY.md)
 
-## Install with a Consumer
+## Build and install the disconnected release candidate
 
-Once compatible provider and Consumer release artifacts are available, install both into the same Harness profile. For local release candidates, use the packed tarballs (not workspace links):
+With Node 22.18+ and Harness `0.2.2-rc.5`, run from this checkout:
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/dsh-azure-auth.tgz -w
-dsh plugin --profile web add /absolute/path/to/consumer.tgz -w
+npm ci --registry=https://registry.npmjs.org
+npm pack
+# Use a clean test profile; no Foundry plugin is required.
+export DSH_HOME="$(mktemp -d)"
+dsh plugin --profile web add "$PWD/dsh-azure-auth-0.1.0-rc.1.tgz" -w
 dsh web
 ```
 
-Open **Azure Account** to manage the shared connection. Install the provider only once per profile, even if you have multiple Consumers. A Consumer's npm dependency on `dsh-azure-auth` does not replace the direct profile install. Only the provider's bundle inserts the `azure-auth` entry; do not add it manually. The installation spike uses synthetic fixtures, not a released provider or a real Azure connection.
+Open **Azure Account**. It reports **Azure account not connected**. This tarball is a local integration artifact, not a registry release.
+
+## Develop a Consumer against the tarball
+
+In the Consumer checkout, use the actual tarball (not a workspace link) as an npm runtime dependency, and use Cordis's types to build the host plugin:
+
+```sh
+npm install /absolute/path/to/dsh-azure-auth-0.1.0-rc.1.tgz
+npm install -D @deepseek-ai/cordis@4.1.0
+```
+
+Import only `dsh-azure-auth/contract`. The [standalone Consumer fixture](test/fixtures/release-consumer.mts) shows typed service injection and event listeners. Inside an injecting fiber, check `contractVersion` before using `current()`; the release candidate returns `undefined`. Use `isAzureAuthError` for known structured errors, not `instanceof`.
+
+For an installed bridge smoke test, add the packed Consumer to the **same profile** as Azure Account (`dsh plugin --profile web add /absolute/path/to/consumer.tgz -w`). The Consumer's npm dependency does not replace the direct profile install. Only the provider's bundle inserts `azure-auth`, and the Consumer's bundle inserts only itself. Keep both local tarballs available during local installation; replace the local dependency reference with a distributable one before releasing the bridge.
+
+Run `npm run test:release` in this repo to pack and install both artifacts from scratch and verify the disconnected state through the Consumer. The test needs `dsh` and Chrome; set `DSH_BIN` or `CHROMIUM_BIN` to override the executables. `npm test` also runs the earlier, synthetic [installation spike](docs/installation-spike.md).

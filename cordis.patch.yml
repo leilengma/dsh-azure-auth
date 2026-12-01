@@ -1,0 +1,3 @@
+- insert:
+    - id: azure-auth
+      name: dsh-azure-auth

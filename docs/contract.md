@@ -1,6 +1,6 @@
 # Azure Auth contract (v1)
 
-**Status:** proposed · **Owner:** `dsh-azure-auth` · **First Consumer:** `dsh-foundry-bridge`
+**Status:** v1 TypeScript surface available in the disconnected release candidate; connected behavior below is specified but not yet implemented · **Owner:** `dsh-azure-auth` · **First Consumer:** `dsh-foundry-bridge`
 **Decisions:** [ADR-0001](adr/0001-shared-azure-connection-plugin.md) · **Terms:** [GLOSSARY](../GLOSSARY.md)
 
 This document defines how a **Consumer** plugin gets Azure credentials from `dsh-azure-auth`. It is the only interface between the plugins. Anything not written here is internal to `dsh-azure-auth` and can change without notice.
@@ -177,7 +177,7 @@ declare module '@deepseek-ai/cordis' {
 
 ## 6. Compatibility
 
-- `contractVersion` changes only for a breaking change. Adding a `AzureResource` value, an error code, or an optional field is a minor change, so Consumers must handle unknown error codes as `cli-error`.
+- `contractVersion` changes only for a breaking change. Adding an `AzureResource` value, an error code, or an optional field is a minor change. `isAzureAuthError` recognizes only codes known to the Consumer's installed contract. Use a sanitized `cli-error` fallback for an unrecognized provider failure, while preserving caller cancellation.
 - A Consumer checks `ctx.azureAuth.contractVersion === 1` inside its inject callback. On any other value it registers nothing that needs Azure and reports "incompatible Azure Auth plugin" in its own page.
 - A Consumer reports three states without injecting the service: `ctx.get('azureAuth')` is absent ("Azure Auth plugin not loaded"), the version is incompatible, or `current()` is `undefined` ("Azure account not connected"). Its page always offers **Refresh** to recheck availability. Offer **Open Azure Account** when the panel exists, otherwise explain how to install or enable it. When connected, Refresh must request fresh Consumer data, not merely repaint the cached view.
 
