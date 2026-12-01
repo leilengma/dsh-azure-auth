@@ -211,6 +211,7 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
   const cli = join(root, 'trusted-az')
   const fakeAccount = join(root, 'account.json')
   const cliLog = join(root, 'cli.jsonl')
+  const configDir = join(root, "Harness host's Azure profile")
   for (const executable of [fallback, cli]) {
     await copyFile(fixture('fake-az.mjs'), executable)
     // Extensionless fixtures run as ESM because their imports are detected by Node 22.
@@ -223,7 +224,7 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
   const commands = async () => (await readFile(cliLog, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
   const p = await profile(t, root, browser, 'release', {
     PATH: `${root}:${env.PATH}`, AZURE_AUTH_FAKE_LOG: cliLog, AZURE_AUTH_FAKE_ACCOUNT: fakeAccount,
-    AZURE_AUTH_FAILING_CONSUMER: consumerA.id,
+    AZURE_AUTH_FAILING_CONSUMER: consumerA.id, AZURE_CONFIG_DIR: configDir,
   })
   const button = (page, name) => page.getByRole('button', {name, exact: true})
   const panelState = (page, connected) => page.getByText(`Azure account ${connected ? 'connected' : 'not connected'}.`, {exact: true}).waitFor()
@@ -393,6 +394,114 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
     await open(connectedPage, provider)
     await panelState(connectedPage, false)
     assert.ok(!(await p.journal()).some(row => row.sessionId), 'Disconnect persists across restart')
+
+    await t.test('sign in from the authenticated panel, then publish only after verification', async () => {
+      const page = connectedPage
+      const loginGate = join(root, 'finish-login')
+      const verificationGate = join(root, 'verify-login')
+      await writeFile(fakeAccount, JSON.stringify({login: {gate: loginGate, result: {
+        name: 'private-interactive@example.invalid', subscription: 'private-subscription', id: 'private-tenant',
+        slow: {gate: verificationGate, marker: join(root, 'verified-login')},
+      }}}))
+      await button(page, 'Check Azure CLI').click()
+      await page.getByText(/Azure CLI is signed out/).waitFor()
+      assert.equal((await fetch(new URL('/api/azure-auth/login', page.url()), {method: 'POST'})).status, 401)
+      await button(page, 'Sign in').click()
+      await waitFor('browser sign-in did not start', async () => (await commands()).some(row => row.args[0] === 'login'))
+      await button(page, 'Cancel sign-in').waitFor()
+      await writeFile(loginGate, '')
+      await waitFor('sign-in did not verify the resulting account', async () => {
+        const rows = await commands()
+        return rows.slice(rows.findIndex(row => row.args[0] === 'login') + 1).some(row => row.args[1] === 'show')
+      })
+      assert.equal(JSON.parse((await api(page, 'status')).text).connected, false)
+      assert.ok(!(await p.journal()).some(row => row.sessionId), 'CLI login alone must not publish a session')
+      await writeFile(verificationGate, '')
+      await panelState(page, true)
+      const signedIn = await sharedSession()
+      assert.match(await p.patch(), /connection: enabled/)
+      await account(undefined)
+      await button(page, 'Check Azure CLI').click()
+      await panelState(page, false)
+      await ended(signedIn)
+    })
+
+    await t.test('Cancel sign-in stops the host process without publishing a session', async () => {
+      const page = connectedPage
+      const gate = join(root, 'finish-cancelled-login')
+      await writeFile(fakeAccount, JSON.stringify({login: {gate, result: {
+        name: 'private-cancelled@example.invalid', subscription: 'private-subscription', id: 'private-tenant',
+      }}}))
+      const before = (await commands()).length
+      const beforeEvents = (await p.journal()).length
+      await button(page, 'Sign in').click()
+      const login = await waitFor('cancellable CLI login did not start', async () =>
+        (await commands()).slice(before).find(row => row.args[0] === 'login'))
+      await button(page, 'Cancel sign-in').click()
+      await page.getByText('Sign-in cancelled.', {exact: true}).waitFor()
+      await panelState(page, false)
+      await waitFor('cancelled login was not terminated', () => {
+        try { process.kill(login.pid, 0); return false } catch (error) { return error.code === 'ESRCH' }
+      })
+      await writeFile(gate, '')
+      assert.equal(JSON.parse((await api(page, 'status')).text).cli, 'signed-out')
+      assert.ok(!(await p.journal()).slice(beforeEvents).some(row => row.sessionId), 'cancelled login cannot publish a session')
+    })
+
+    await t.test('terminal fallback uses the same profile and both paths refuse a nonempty profile', async () => {
+      const page = connectedPage
+      const gate = join(root, 'finish-device-login')
+      const login = {noBrowser: true, gate, result: {
+        name: 'private-terminal@example.invalid', subscription: 'private-subscription', id: 'private-tenant',
+      }}
+      const setProfile = subscriptions => writeFile(fakeAccount, JSON.stringify({subscriptions, login}))
+      const loginCommands = async () => (await commands()).filter(row => row.args[0] === 'login')
+      const before = (await loginCommands()).length
+      const beforeEvents = (await p.journal()).length
+      const existing = [{id: 'private-existing-default', isDefault: true}]
+      await setProfile(existing)
+      await button(page, 'Sign in').click()
+      await page.getByText(/Sign-in was blocked to protect your default subscription/).waitFor()
+      assert.equal((await loginCommands()).length, before, 'interactive sign-in must not invoke az login')
+      assert.deepEqual(JSON.parse(await readFile(fakeAccount, 'utf8')).subscriptions, existing)
+
+      await setProfile([])
+      await button(page, 'Sign in').click()
+      await page.getByText(/could not open a browser on the Harness host/).waitFor()
+      const status = await api(page, 'status')
+      assert.doesNotMatch(status.text, /private-device-code/)
+      const terminal = page.locator('pre code').filter({hasText: '--use-device-code'})
+      const command = await terminal.textContent()
+      const terminalEnv = {...env, AZURE_CONFIG_DIR: join(root, 'other-profile'),
+        AZURE_AUTH_FAKE_LOG: cliLog, AZURE_AUTH_FAKE_ACCOUNT: fakeAccount}
+      assert.ok(command)
+      await setProfile(existing)
+      assert.throws(() => run('/bin/sh', ['-c', command], {env: terminalEnv, stdio: 'pipe'}), /Cannot confirm an empty Azure CLI profile/)
+      assert.equal((await loginCommands()).length, before + 1, 'terminal sign-in must recheck the profile before az login')
+      assert.deepEqual(JSON.parse(await readFile(fakeAccount, 'utf8')).subscriptions, existing)
+      await setProfile([])
+      await button(page, 'Verify terminal sign-in').click()
+      await page.getByText(/Could not verify sign-in in the selected Azure CLI profile/).waitFor()
+      await panelState(page, false)
+      assert.ok(!(await p.journal()).slice(beforeEvents).some(row => row.sessionId))
+
+      await writeFile(gate, '')
+      run('/bin/sh', ['-c', command], {env: terminalEnv})
+      assert.equal(JSON.parse((await api(page, 'status')).text).connected, false, 'terminal login is not explicit verification')
+      assert.ok(!(await p.journal()).slice(beforeEvents).some(row => row.sessionId))
+      await button(page, 'Verify terminal sign-in').click()
+      await panelState(page, true)
+      const signedIn = await sharedSession()
+      assert.match(await p.patch(), /connection: enabled/)
+      const loginAttempts = (await loginCommands()).slice(before)
+      assert.deepEqual(loginAttempts.map(({path, configDir, args}) => ({path, configDir, args})), [
+        {path: fallback, configDir, args: ['login', '--output', 'none']},
+        {path: fallback, configDir, args: ['login', '--use-device-code', '--output', 'none']},
+      ])
+      await button(page, 'Disconnect').click()
+      await panelState(page, false)
+      await ended(signedIn)
+    })
   } finally {
     await p.stop()
   }

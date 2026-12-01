@@ -1,6 +1,6 @@
 import {createElement as h, useEffect, useState, type ComponentType, type FormEvent} from 'react';
 import {AZURE_AUTH_PANEL} from './contract.js';
-import {accountApi, accountMethods, type AccountAction, type AccountStatus} from './panel-state.js';
+import {accountApi, accountMethods, type AccountAction, type AccountStatus, type LoginProblem} from './panel-state.js';
 
 const label = 'Azure Account';
 type Slot =
@@ -22,9 +22,19 @@ const guidance: Record<AccountStatus['cli'], string> = {
   'invalid-path': 'The configured Azure CLI path is not executable. Correct it or clear it to search absolute PATH entries and common locations.',
   'unsupported-platform': 'Azure Account requires a directly executable Azure CLI on macOS or Linux.',
   'cli-error': 'Could not verify Azure CLI. On the Harness host, check az --version and az account show, then try again.',
-  'signed-out': 'Azure CLI is signed out. Sign in on the Harness host with az login, then choose Connect.',
+  'signed-out': 'Azure CLI is signed out. Choose Sign in to open a browser on the Harness host.',
   'unsupported-account': 'Sign in to Azure CLI with a user account in Azure public cloud, then choose Connect.',
   'ready': '',
+};
+
+const loginGuidance: Record<LoginProblem, string> = {
+  'profile-unverified': 'Could not confirm an empty Azure CLI profile. Check Azure CLI and choose Connect if already signed in.',
+  'profile-not-empty': 'Azure CLI still has subscriptions. Sign-in was blocked to protect your default subscription.',
+  'browser-unavailable': 'Azure CLI could not open a browser on the Harness host.',
+  'timed-out': 'Browser sign-in timed out.',
+  'cancelled': 'Sign-in cancelled.',
+  'failed': 'Azure CLI sign-in could not be verified.',
+  'terminal-unverified': 'Could not verify sign-in in the selected Azure CLI profile.',
 };
 
 class PanelRequestError extends Error {}
@@ -51,7 +61,8 @@ function AccountPanel() {
   const [status, setStatus] = useState<AccountStatus>();
   const [path, setPath] = useState('');
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(true);
+  const [action, setAction] = useState<AccountAction | undefined>('status');
+  const polling = !action && status?.signingIn === true;
 
   function update(next: AccountStatus) {
     setStatus(next);
@@ -66,51 +77,87 @@ function AccountPanel() {
       if (!controller.signal.aborted) setError(error instanceof PanelRequestError ? error.message
         : 'Could not load Azure Account. Check that the plugin is enabled, then try again.');
     }).finally(() => {
-      if (!controller.signal.aborted) setBusy(false);
+      if (!controller.signal.aborted) setAction(undefined);
     });
     return () => controller.abort();
   }, []);
 
-  async function run(action: AccountAction) {
-    setBusy(true);
+  useEffect(() => {
+    if (!polling) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    function poll() {
+      timer = setTimeout(async () => {
+        try {
+          const next = await request('status', {signal: controller.signal});
+          if (controller.signal.aborted) return;
+          update(next);
+          setError('');
+          if (next.signingIn) poll();
+        } catch {
+          if (controller.signal.aborted) return;
+          setError('Could not check the sign-in. Retrying…');
+          poll();
+        }
+      }, 500);
+    }
+    poll();
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [polling]);
+
+  async function run(nextAction: AccountAction) {
+    setAction(nextAction);
     setError('');
     try {
-      update(await request(action, action === 'az-path' ? {path} : undefined));
+      const next = await request(nextAction, nextAction === 'az-path' ? {path} : undefined);
+      update(next);
     } catch (error) {
       // Do not continue to show an old connection after a failed change.
       setStatus(undefined);
       setError(error instanceof PanelRequestError ? error.message
         : 'Could not update Azure Account. Check the connection and try again.');
     } finally {
-      setBusy(false);
+      setAction(undefined);
     }
   }
 
+  const busy = action !== undefined;
+  const signingIn = status?.signingIn === true;
+  const blocked = busy || signingIn;
   const writable = status?.writable === true;
   const dirty = status !== undefined && path !== status.azPath;
   const connectable = status && ['ready', 'signed-out', 'unsupported-account', 'cli-error'].includes(status.cli);
-  return h('section', {style: {padding: '1.25rem', maxWidth: '44rem'}, 'aria-busy': busy},
+  return h('section', {style: {padding: '1.25rem', maxWidth: '44rem'}, 'aria-busy': busy && !signingIn},
     h('h1', null, label),
-    h('p', {role: 'status'}, status?.connected ? 'Azure account connected.'
+    h('p', {role: 'status'}, signingIn ? 'Waiting for sign-in on the Harness host…'
+      : status?.connected ? 'Azure account connected.'
       : status ? 'Azure account not connected.' : busy ? 'Checking Azure Account…' : 'Azure Account status is unavailable.'),
     error && h('p', {role: 'alert'}, error),
     status && !writable && h('p', {role: 'alert'}, settingsUnavailable),
-    status && guidance[status.cli] && h('p', null, guidance[status.cli]),
+    !signingIn && status?.loginProblem && h('p', {role: 'status'}, loginGuidance[status.loginProblem]),
+    !signingIn && status && !(status.loginProblem && status.cli === 'signed-out') && guidance[status.cli] && h('p', null, guidance[status.cli]),
+    !signingIn && status?.terminalCommand && h('div', null,
+      h('p', null, 'Run this command in a terminal on the Harness host. After signing in, return here to verify the connection.'),
+      h('pre', {style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}}, h('code', null, status.terminalCommand)),
+      h('button', {type: 'button', disabled: blocked || !writable || dirty, onClick: () => void run('check-terminal-login')}, 'Verify terminal sign-in'),
+    ),
     status?.executable && h('p', null, 'Selected CLI: ', h('code', null, status.executable.path), ` (${status.executable.version})`),
-    h('form', {onSubmit: (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); if (!busy && writable && dirty) void run('az-path'); }},
+    h('form', {onSubmit: (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); if (!blocked && writable && dirty) void run('az-path'); }},
       h('label', null, 'Azure CLI executable path ', h('input', {
         value: path,
         onChange: event => setPath(event.currentTarget.value),
         maxLength: 4096,
-        disabled: busy || !writable,
+        disabled: blocked || !writable,
         placeholder: 'Search PATH when blank',
       })),
-      ' ', h('button', {type: 'submit', disabled: busy || !writable || !dirty}, 'Save path'),
+      ' ', h('button', {type: 'submit', disabled: blocked || !writable || !dirty}, 'Save path'),
     ),
     h('p', null, 'Use only an Azure CLI executable you trust to run on the Harness host. Changing the path ends the existing connection.'),
     h('div', null,
-      h('button', {type: 'button', disabled: busy || !writable || dirty || !connectable || status?.connected, onClick: () => void run('connect')}, 'Connect'),
-      ' ', h('button', {type: 'button', disabled: busy || !writable || !status?.wantsConnection, onClick: () => void run('disconnect')}, 'Disconnect'),
+      h('button', {type: 'button', disabled: blocked || !writable || dirty || !connectable || status?.connected, onClick: () => void run('connect')}, 'Connect'),
+      signingIn ? h('button', {type: 'button', disabled: busy, onClick: () => void run('cancel-login')}, 'Cancel sign-in')
+        : status?.cli === 'signed-out' && h('button', {type: 'button', disabled: blocked || !writable || dirty, onClick: () => void run('login')}, 'Sign in'),
+      ' ', h('button', {type: 'button', disabled: blocked || !writable || !status?.wantsConnection, onClick: () => void run('disconnect')}, 'Disconnect'),
       ' ', h('button', {type: 'button', disabled: busy, onClick: () => void run('status')}, 'Check Azure CLI'),
     ),
     h('p', null, 'Disconnect ends the connection for every Consumer. It does not sign you out of Azure CLI or change your default subscription.'),

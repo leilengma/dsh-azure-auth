@@ -1,6 +1,6 @@
 # Build the Azure Account plugin
 
-**Status:** T0 and T1 complete; the release candidate can connect an existing CLI account ([#3](https://github.com/leilengma/dsh-azure-auth/issues/3)). Remaining sign-in, inventory, token, and recovery work is tracked separately. **Normative interface:** [Azure Auth v1](../contract.md). **Decision:** [one connection per profile](../adr/0001-shared-azure-connection-plugin.md).
+**Status:** T0 and T1 complete; the release candidate can connect an existing CLI account ([#3](https://github.com/leilengma/dsh-azure-auth/issues/3)) and sign in from Azure Account ([#4](https://github.com/leilengma/dsh-azure-auth/issues/4)). Remaining inventory, token, and tenant recovery work is tracked separately. **Normative interface:** [Azure Auth v1](../contract.md). **Decision:** [one connection per profile](../adr/0001-shared-azure-connection-plugin.md).
 
 **Outcome:** A user installs Azure Account and a Consumer into the same Harness profile, opens **Azure Account** in Harness settings, connects once, and can use that connection from any compatible Consumer. The provider works without Foundry installed. It does not discover models or call Foundry. There is no migration of unpublished bridge credentials or settings.
 

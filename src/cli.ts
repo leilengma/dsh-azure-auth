@@ -2,14 +2,27 @@ import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {constants} from 'node:fs';
 import {access, stat} from 'node:fs/promises';
-import {delimiter, isAbsolute, join} from 'node:path';
+import {homedir} from 'node:os';
+import {delimiter, isAbsolute, join, resolve} from 'node:path';
+import type {LoginProblem} from './panel-state.js';
 
 const commonPaths = ['/opt/homebrew/bin/az', '/usr/local/bin/az', '/usr/bin/az', '/bin/az'];
 const accountArgs = ['account', 'show', '--output', 'json', '--only-show-errors'];
+const listArgs = ['account', 'list', '--all', '--output', 'json', '--only-show-errors'];
+const profileDir = resolve(process.env.AZURE_CONFIG_DIR || join(homedir(), '.azure'));
+const profileEnv = {AZURE_CONFIG_DIR: profileDir, AZURE_EXTENSION_USE_DYNAMIC_INSTALL: 'no'};
+const loginEnv = {AZURE_CORE_LOGIN_EXPERIENCE_V2: 'off'};
+const noBrowser = /found no browser in current environment|to sign in, use a web browser to open the page/i;
+
+interface CliExecutable {path: string; version: string}
 
 export type CliCheck =
-  | {kind: 'missing' | 'invalid-path' | 'unsupported-platform' | 'cli-error' | 'signed-out' | 'unsupported-account'}
-  | {kind: 'verified'; path: string; version: string; identity: string};
+  | {kind: 'missing' | 'invalid-path' | 'unsupported-platform' | 'cli-error' | 'unsupported-account'}
+  | ({kind: 'signed-out'} & CliExecutable)
+  | ({kind: 'verified'; identity: string} & CliExecutable);
+
+type RunResult = {kind: 'exited'; code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string}
+  | {kind: 'error' | 'browser-unavailable' | 'timed-out'};
 
 export function validPathSetting(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 4096
@@ -26,13 +39,13 @@ async function executable(path: string): Promise<boolean> {
   }
 }
 
-function run(path: string, args: string[], signal: AbortSignal) {
+function run(path: string, args: string[], signal: AbortSignal, browserLogin = false) {
   signal.throwIfAborted();
-  return new Promise<{code: number | null; stdout: string; stderr: string} | undefined>((resolve, reject) => {
+  return new Promise<RunResult>((resolve, reject) => {
     const child = spawn(path, args, {
       shell: false,
       detached: true,
-      env: {...process.env, AZURE_EXTENSION_USE_DYNAMIC_INSTALL: 'no'},
+      env: {...process.env, ...profileEnv, ...(browserLogin && loginEnv)},
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const stdout: Buffer[] = [];
@@ -53,26 +66,33 @@ function run(path: string, args: string[], signal: AbortSignal) {
       }
       return true;
     }
-    function fail() {
-      if (finish(true)) resolve(undefined);
+    function fail(kind: 'error' | 'browser-unavailable' | 'timed-out') {
+      if (finish(true)) resolve({kind});
     }
     function abort() {
       if (finish(true)) reject(signal.reason);
     }
     function collect(chunks: Buffer[]) {
+      let tail = '';
       return (chunk: Buffer) => {
         if (finished) return;
         size += chunk.length;
-        if (size > 1024 * 1024) fail();
-        else chunks.push(chunk);
+        if (size > 1024 * 1024) return fail('error');
+        chunks.push(chunk);
+        if (browserLogin) {
+          const text = tail + chunk.toString('utf8');
+          // Do not wait on Azure CLI's automatic device-code flow or relay its output.
+          if (noBrowser.test(text)) return fail('browser-unavailable');
+          tail = text.slice(-128);
+        }
       };
     }
-    const timer = setTimeout(fail, 15_000);
+    const timer = setTimeout(() => fail('timed-out'), browserLogin ? 5 * 60_000 : 15_000);
     child.stdout.on('data', collect(stdout));
     child.stderr.on('data', collect(stderr));
-    child.once('error', fail);
-    child.once('close', code => {
-      if (finish(false)) resolve({code, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8')});
+    child.once('error', () => fail('error'));
+    child.once('close', (code, signal) => {
+      if (finish(false)) resolve({kind: 'exited', code, signal, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8')});
     });
     signal.addEventListener('abort', abort, {once: true});
   });
@@ -88,6 +108,7 @@ export async function inspectCli(configured: string, signal: AbortSignal): Promi
   ]);
   let path: string | undefined;
   for (const candidate of candidates) {
+    if (!validPathSetting(candidate)) continue;
     const found = await executable(candidate);
     signal.throwIfAborted();
     if (found) {
@@ -97,14 +118,18 @@ export async function inspectCli(configured: string, signal: AbortSignal): Promi
   }
   if (!path) return {kind: configured ? 'invalid-path' : 'missing'};
   const versionResult = await run(path, ['--version'], signal);
-  const version = versionResult?.code === 0 && /^azure-cli[ \t]+(\d+\.\d+\.\d+(?:[-+.]\w{1,20})?)(?:[ \t]+\*)?[ \t\r]*$/m.exec(versionResult.stdout)?.[1];
+  const version = versionResult.kind === 'exited' && versionResult.code === 0 && /^azure-cli[ \t]+(\d+\.\d+\.\d+(?:[-+.]\w{1,20})?)(?:[ \t]+\*)?[ \t\r]*$/m.exec(versionResult.stdout)?.[1];
   if (!version) return {kind: 'cli-error'};
 
+  return checkAccount({path, version}, signal);
+}
+
+async function checkAccount({path, version}: CliExecutable, signal: AbortSignal): Promise<CliCheck> {
   const account = await run(path, accountArgs, signal);
-  if (!account || account.code === null) return {kind: 'cli-error'};
+  if (account.kind !== 'exited' || account.code === null) return {kind: 'cli-error'};
   if (account.code !== 0) {
     const signedOut = /please run ['"`]?az login['"`]? to (?:setup account|log in)/i.test(`${account.stderr}\n${account.stdout}`);
-    return {kind: signedOut ? 'signed-out' : 'cli-error'};
+    return signedOut ? {kind: 'signed-out', path, version} : {kind: 'cli-error'};
   }
   try {
     const value: unknown = JSON.parse(account.stdout);
@@ -123,4 +148,38 @@ export async function inspectCli(configured: string, signal: AbortSignal): Promi
   } catch {
     return {kind: 'cli-error'};
   }
+}
+
+export async function loginCli(configured: string, signal: AbortSignal): Promise<{cli: CliCheck; problem?: LoginProblem}> {
+  const cli = await inspectCli(configured, signal);
+  if (cli.kind !== 'signed-out') return {cli, problem: 'profile-unverified'};
+  const inventory = await run(cli.path, listArgs, signal);
+  if (inventory.kind !== 'exited' || inventory.code !== 0) return {cli, problem: 'profile-unverified'};
+  let subscriptions: unknown;
+  try { subscriptions = JSON.parse(inventory.stdout); } catch { /* Fail closed. */ }
+  if (!Array.isArray(subscriptions)) return {cli, problem: 'profile-unverified'};
+  if (subscriptions.length) return {cli, problem: 'profile-not-empty'};
+
+  const login = await run(cli.path, ['login', '--output', 'none'], signal, true);
+  if (login.kind === 'browser-unavailable' || login.kind === 'timed-out') return {cli, problem: login.kind};
+  if (login.kind !== 'exited') return {cli, problem: 'failed'};
+  if (login.code !== 0) {
+    const cancelled = login.signal === 'SIGINT' || login.code === 130
+      || /\b(?:user (?:has )?cancell?ed|authentication (?:was )?cancell?ed|keyboardinterrupt)\b/i.test(`${login.stderr}\n${login.stdout}`);
+    return {cli, problem: cancelled ? 'cancelled' : 'failed'};
+  }
+  const verified = await checkAccount(cli, signal);
+  return verified.kind === 'verified' ? {cli: verified} : {cli, problem: 'failed'};
+}
+
+function shellQuote(value: string) {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function terminalLoginCommand(path: string): string {
+  const environment = Object.entries({...profileEnv, ...loginEnv}).map(([key, value]) => `${key}=${shellQuote(value)}`).join(' ');
+  const az = `${environment} ${shellQuote(path)}`;
+  // Recheck immediately before running login; the profile can change after the command is shown.
+  const script = `if subscriptions=$(${az} ${listArgs.join(' ')}) && [ "$subscriptions" = '[]' ]; then ${az} login --use-device-code --output none; else printf '%s\\n' 'Cannot confirm an empty Azure CLI profile. Check Azure CLI and choose Connect if already signed in.' >&2; exit 1; fi`;
+  return `/bin/sh -c ${shellQuote(script)}`;
 }
