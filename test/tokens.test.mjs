@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {execSync} from 'node:child_process';
 import {chmod, copyFile, mkdtemp, readFile, rename, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -13,7 +14,7 @@ const arm = 'https://management.azure.com/';
 const cognitive = 'https://cognitiveservices.azure.com';
 const errorCode = code => error => isAzureAuthError(error) && error.code === code;
 
-async function connected(t) {
+async function connected(t, {recovered} = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'azure-tokens-'));
   const azPath = join(dir, 'az');
   const config = join(dir, 'account.json');
@@ -28,6 +29,7 @@ async function connected(t) {
     writable: () => true,
     async save(patch) { settings = {...settings, ...patch}; },
     changed() {},
+    recovered,
   });
   t.after(async () => {
     account.dispose();
@@ -43,9 +45,10 @@ async function connected(t) {
   await account.status();
   const session = account.service.current();
   assert.ok(session);
-  const commands = async () => (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line).args);
+  const commandLog = async () => (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const commands = async () => (await commandLog()).map(entry => entry.args);
   const acquisitions = async () => (await commands()).filter(args => args[1] === 'get-access-token');
-  return {account, session, setProfile, dir, commands, acquisitions, settings: () => settings};
+  return {account, session, setProfile, dir, commands, commandLog, acquisitions, settings: () => settings};
 }
 
 const signal = () => new AbortController().signal;
@@ -168,6 +171,123 @@ test('a verification failure refuses cached credentials and returns a sanitized 
   await setProfile();
   assert.notEqual(await read(), original);
   assert.equal((await acquisitions()).length, 2);
+});
+
+test('reauth-required marks a tenant for either Resource until a token succeeds', async t => {
+  const {account, session, setProfile} = await connected(t);
+  for (const resource of ['arm', 'cognitive-services']) {
+    await setProfile({token: {stderr: 'AADSTS50076: additional authentication needed'}});
+    await assert.rejects(session.getToken(tenant, resource, signal()), errorCode('reauth-required'));
+    assert.deepEqual((await account.refresh(signal())).tenantRecovery, [{tenantId: tenant}]);
+    await setProfile();
+    await session.getToken(tenant, resource, signal());
+    assert.deepEqual((await account.status()).tenantRecovery, []);
+  }
+});
+
+const reauth = {stderr: 'AADSTS50076: additional authentication needed'};
+const recoveredAccount = {
+  name: 'PRIMARY@example.invalid', id: tenant, subscription: tenant, token: {value: 'isolated-bearer'},
+};
+
+async function waitForRecovery(account, predicate) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const status = await account.status();
+    if (await predicate(status)) return status;
+    assert.ok(Date.now() < deadline, 'tenant recovery did not reach the expected state');
+    await delay(20);
+  }
+}
+
+test('tenant recovery installs a replacement before notifying both Consumers', async t => {
+  let notify;
+  const notification = new Promise(resolve => { notify = resolve; });
+  const {account, session, setProfile, commandLog} = await connected(t, {
+    recovered: (id, recoveredTenant) => notify({id, recoveredTenant, retries: [
+      session.getToken(tenant, 'arm', signal()),
+      session.getToken(tenant, 'cognitive-services', signal()),
+    ]}),
+  });
+  await setProfile({token: reauth, login: {result: recoveredAccount}});
+  await assert.rejects(account.recoverTenant(session.id, tenant, 'browser'), {name: 'TenantRecoveryUnavailable'});
+  await assert.rejects(session.getToken(tenant, 'arm', signal()), errorCode('reauth-required'));
+  await assert.rejects(account.recoverTenant(session.id, '--help', 'browser'), {name: 'TenantRecoveryUnavailable'});
+  await assert.rejects(account.recoverTenant('wrong-session', tenant, 'browser'), {name: 'TenantRecoveryUnavailable'});
+  await assert.rejects(account.recoverTenant(session.id, tenant, 'terminal'), {name: 'TenantRecoveryUnavailable'});
+  const started = await account.recoverTenant(session.id, tenant.toUpperCase(), 'browser');
+  assert.deepEqual(started.tenantRecovery, [{tenantId: tenant, running: true}]);
+  const {id, recoveredTenant, retries} = await Promise.race([
+    notification, delay(5000, undefined, {ref: false}).then(() => assert.fail('missing tenant-recovered')),
+  ]);
+  assert.equal(id, session.id);
+  assert.equal(recoveredTenant, tenant);
+  assert.deepEqual((await Promise.all(retries)).map(token => token.value), ['isolated-bearer', 'isolated-bearer']);
+  assert.deepEqual((await account.status()).tenantRecovery, []);
+  assert.equal(account.service.current(), session);
+  const commands = await commandLog();
+  const login = commands.find(entry => entry.args[0] === 'login');
+  assert.notEqual(login.configDir, commands[0].configDir);
+  assert.deepEqual(login.args.slice(0, 3), ['login', '--tenant', tenant]);
+  assert.equal(await session.getToken(otherTenant, 'arm', signal()).catch(error => error.code), 'reauth-required');
+});
+
+test('terminal recovery verifies only the issued isolated profile and retires the command', async t => {
+  const events = [];
+  const {account, session, setProfile, commandLog} = await connected(t, {recovered: (...args) => events.push(args)});
+  await setProfile({token: reauth, login: {noBrowser: true, result: recoveredAccount}});
+  await assert.rejects(session.getToken(tenant, 'cognitive-services', signal()), errorCode('reauth-required'));
+  await account.recoverTenant(session.id, tenant, 'browser');
+  const fallback = await waitForRecovery(account, status => Boolean(status.tenantRecovery[0]?.terminalCommand));
+  const {terminalCommand} = fallback.tenantRecovery[0];
+  assert.equal(fallback.tenantRecovery[0].problem, 'browser-unavailable');
+  await account.recoverTenant(session.id, tenant, 'terminal');
+  await waitForRecovery(account, status => status.tenantRecovery[0]?.problem === 'terminal-unverified');
+  assert.deepEqual(events, []);
+  execSync(terminalCommand, {stdio: 'pipe'});
+  await account.recoverTenant(session.id, tenant, 'terminal');
+  const recovered = await waitForRecovery(account, status => !status.tenantRecovery[0]?.running);
+  assert.deepEqual(events, [[session.id, tenant]]);
+  assert.deepEqual(recovered.tenantRecovery, []);
+  await assert.rejects(account.recoverTenant(session.id, tenant, 'browser'), {name: 'TenantRecoveryUnavailable'});
+  assert.throws(() => execSync(terminalCommand, {stdio: 'pipe'}));
+  assert.equal((await session.getToken(tenant, 'cognitive-services', signal())).value, 'isolated-bearer');
+  const login = (await commandLog()).filter(entry => entry.args[0] === 'login');
+  assert.equal(login.length, 2);
+  assert.equal(login[0].configDir, login[1].configDir);
+});
+
+test('Disconnect during recovery drops the mark and suppresses late completion', async t => {
+  const events = [];
+  const {account, session, setProfile, dir, commandLog} = await connected(t, {recovered: (...args) => events.push(args)});
+  const gate = join(dir, 'login-gate');
+  await setProfile({token: reauth, login: {gate, result: recoveredAccount}});
+  await assert.rejects(session.getToken(tenant, 'arm', signal()), errorCode('reauth-required'));
+  await account.recoverTenant(session.id, tenant, 'browser');
+  await waitForRecovery(account, async () => (await commandLog()).some(entry => entry.args[0] === 'login'));
+  await assert.rejects(account.recoverTenant(session.id, tenant, 'browser'), {name: 'TenantRecoveryUnavailable'});
+  await account.change({kind: 'disconnect'});
+  await writeFile(gate, 'release');
+  assert.equal(account.service.current(), undefined);
+  assert.equal(session.signal.aborted, true);
+  const next = await account.change({kind: 'connect'});
+  assert.notEqual(next.connectionId, session.id);
+  assert.deepEqual(next.tenantRecovery, []);
+  assert.deepEqual(events, []);
+});
+
+test('tenant recovery with another principal disconnects without acquiring its tokens', async t => {
+  const events = [];
+  const {account, session, setProfile, settings, acquisitions} = await connected(t, {recovered: (...args) => events.push(args)});
+  await setProfile({token: reauth, login: {result: {...recoveredAccount, name: 'different@example.invalid'}}});
+  await assert.rejects(session.getToken(tenant, 'arm', signal()), errorCode('reauth-required'));
+  await account.recoverTenant(session.id, tenant, 'browser');
+  const status = await waitForRecovery(account, next => next.loginProblem === 'identity-changed');
+  assert.equal(status.connected, false);
+  assert.equal(settings().connection, 'disconnected');
+  assert.equal(session.signal.reason.code, 'signed-out');
+  assert.equal((await acquisitions()).length, 1);
+  assert.deepEqual(events, []);
 });
 
 test('Consumers receive distinct structural errors without raw credential output', async t => {

@@ -1,6 +1,6 @@
 # Azure Auth contract (v1)
 
-**Status:** v1 TypeScript surface, CLI connection lifecycle, primary sign-in, tenant inventory, and shared tokens are available in the local release candidate; tenant recovery is specified below but not yet implemented · **Owner:** `dsh-azure-auth` · **First Consumer:** `dsh-foundry-bridge`
+**Status:** v1 TypeScript surface, CLI connection lifecycle, primary sign-in, tenant inventory, shared tokens, and tenant recovery are available in the local release candidate · **Owner:** `dsh-azure-auth` · **First Consumer:** `dsh-foundry-bridge`
 **Decisions:** [ADR-0001](adr/0001-shared-azure-connection-plugin.md) · **Terms:** [GLOSSARY](../GLOSSARY.md)
 
 This document defines how a **Consumer** plugin gets Azure credentials from `dsh-azure-auth`. It is the only interface between the plugins. Anything not written here is internal to `dsh-azure-auth` and can change without notice.
@@ -151,13 +151,14 @@ declare module '@deepseek-ai/cordis' {
 - `getToken` checks the session's account before it returns a token. The check is cheap and shared between concurrent callers.
 - Tokens are cached per `(session, tenant, resource)` and reused while they are valid for more than 5 minutes. Concurrent matching callers share one acquisition. Tenant GUIDs are case-insensitive and normalized to lower case. `invalidateToken` only drops the exact cached `AzureToken` object, so a late 401 cannot discard a replacement.
 - After acquiring a token, the provider checks the primary CLI account again and discards the token if verification fails or the account has changed. Azure CLI does not expose a principal selector with `get-access-token --tenant`; verification cannot detect an external switch away and back between the two checks. As with other Azure CLI integrations, don't switch accounts in the shared CLI profile during active requests.
-- Once `session.signal` aborts, every pending and later session call rejects with `session-ended`, and the cache is cleared. Ending a local session does not revoke a bearer token already issued by Entra; Consumers must stop using it and abort work tied to that session.
+- Once `session.signal` aborts, the cache is cleared and session calls reject with `session-ended`; pending calls can instead receive `signed-out` when the isolated profile used a different principal. Ending a local session does not revoke a bearer token already issued by Entra; Consumers must stop using it and abort work tied to that session.
 - A caller's own `signal` aborting rejects with `signal.reason`, not with an `AzureAuthError`. That abort does not cancel a shared acquisition other callers still wait for.
 
-Tenant recovery behavior (planned in [#7](https://github.com/leilengma/dsh-azure-auth/issues/7)):
+Tenant recovery:
 
 - If the tenant was reauthenticated in Azure Account, the provider uses that tenant's isolated CLI profile, but only for the same principal. A different principal ends the connection (`signed-out` to callers, Disconnect with `identity-changed` in Azure Account).
-- `reauth-required` from any Consumer marks the tenant as needing reauthentication in Azure Account. A later successful token for that tenant clears the mark.
+- `reauth-required` from any Consumer marks the tenant as needing reauthentication in Azure Account. A later successful acquisition for that tenant clears the mark. Refresh Azure Account to see outstanding recovery actions, including for tenants with no listed subscription.
+- Recovery uses browser sign-in on the Harness host or verifies terminal sign-in in the profile created for that attempt. Disconnect ends the attempt without publishing it, and clears all tenant marks and isolated profiles.
 
 ### Inventory
 
@@ -175,6 +176,7 @@ Tenant recovery behavior (planned in [#7](https://github.com/leilengma/dsh-azure
 - Never spawn `az`, read Azure CLI files, or persist, log or return tokens to a browser.
 - Bind every piece of work to one session: combine `session.signal` with the work's own signal, and drop results whose `session.id` is no longer current.
 - On `connection-changed`, invalidate all state derived from the old session. Start again only if `session` is defined.
+- On `tenant-recovered`, retry affected work only if the event's session ID is still current.
 - On HTTP 401 from a Resource, call `invalidateToken(token)` and retry at most once.
 - Map `AzureAuthError.code` to your own user-facing errors. For `reauth-required`, `no-access-in-tenant` and `signed-out`, point the user to **Azure Account** and do not invent your own sign-in flow.
 - Depend on a compatible `dsh-azure-auth` version range, document the direct profile installation, and leave the provider entry to its own bundle (§2).

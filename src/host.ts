@@ -3,8 +3,8 @@ import type {} from '@deepseek-ai/cordis-plugin-loader';
 import type {ConnectionFetchRoute} from '@deepseek-ai/dsh-client-connection';
 import type {} from '@deepseek-ai/dsh-settings';
 import z from '@deepseek-ai/schemastery';
-import {ChangeSuperseded, createAccount, SettingsUnavailable, type AccountSettings} from './account.js';
-import {validPathSetting} from './cli.js';
+import {ChangeSuperseded, createAccount, SettingsUnavailable, TenantRecoveryUnavailable, type AccountSettings, type RecoveryMode} from './account.js';
+import {normalizeGuid, validPathSetting} from './cli.js';
 import {AZURE_AUTH_SERVICE} from './contract.js';
 import {accountApi, accountMethods, type AccountAction, type AccountStatus} from './panel-state.js';
 
@@ -34,6 +34,7 @@ function route(action: AccountAction, handle: (request: Request) => Promise<Acco
       } catch (error) {
         const [status, code] = error instanceof InvalidRequest ? [400, 'invalid-request'] as const
           : error instanceof ChangeSuperseded ? [409, 'change-superseded'] as const
+          : error instanceof TenantRecoveryUnavailable ? [409, 'tenant-recovery-unavailable'] as const
           : error instanceof SettingsUnavailable ? [503, 'settings-unavailable'] as const
           : [500, 'request-failed'] as const;
         return Response.json({error: code}, {status, headers});
@@ -62,7 +63,21 @@ export function apply(ctx: Context, config: LiveConfig): void {
         console.warn('Azure Account: a Consumer failed to handle the connection change.');
       });
     },
+    recovered: (sessionId, tenantId) => {
+      void ctx.parallel('azure-auth/tenant-recovered', sessionId, tenantId).catch(() => {
+        console.warn('Azure Account: a Consumer failed to handle tenant recovery.');
+      });
+    },
   });
+
+  async function recover(request: Request, mode: RecoveryMode) {
+    const body: unknown = await request.json().catch(() => undefined);
+    if (!body || typeof body !== 'object' || !('tenantId' in body) || !('sessionId' in body)) throw new InvalidRequest();
+    const tenantId = normalizeGuid(body.tenantId);
+    const sessionId = normalizeGuid(body.sessionId);
+    if (!tenantId || !sessionId) throw new InvalidRequest();
+    return account.recoverTenant(sessionId, tenantId, mode);
+  }
 
   ctx.effect(() => {
     account.recheck();
@@ -94,6 +109,8 @@ export function apply(ctx: Context, config: LiveConfig): void {
         route('cancel-login', account.cancelLogin),
         route('check-terminal-login', () => account.change({kind: 'check-terminal-login'})),
         route('disconnect', () => account.change({kind: 'disconnect'})),
+        route('recover-tenant', request => recover(request, 'browser')),
+        route('check-terminal-recovery', request => recover(request, 'terminal')),
         route('az-path', async request => {
           const body: unknown = await request.json().catch(() => undefined);
           if (!body || typeof body !== 'object' || !('azPath' in body) || !validPathSetting(body.azPath)) {

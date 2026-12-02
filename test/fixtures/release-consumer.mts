@@ -31,8 +31,16 @@ export function apply(ctx: Context): void {
         fields: session && Object.keys(session).sort()});
       if (consumer === process.env.AZURE_AUTH_FAILING_CONSUMER) throw new Error('test Consumer listener failed');
     }, {prepend: consumer === process.env.AZURE_AUTH_FAILING_CONSUMER});
-    scope.on('azure-auth/tenant-recovered', (sessionId, tenantId) => {
-      record({event: 'tenant-recovered', sessionId: sessionId.toUpperCase(), tenantId: tenantId.toUpperCase()});
+    scope.on('azure-auth/tenant-recovered', async (sessionId, tenantId) => {
+      const session = service.current();
+      let retrySucceeded = false;
+      if (session?.id === sessionId) {
+        try {
+          await session.getToken(tenantId, 'arm', session.signal);
+          retrySucceeded = true;
+        } catch { /* Record failure without exposing the CLI output or token. */ }
+      }
+      record({event: 'tenant-recovered', consumer, sessionId, tenantId, retrySucceeded});
     });
     scope.inject(['connection'], web => {
       web.effect(() => web.connection.fetch.register({

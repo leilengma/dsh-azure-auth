@@ -228,10 +228,13 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
   })
   const button = (page, name) => page.getByRole('button', {name, exact: true})
   const panelState = (page, connected) => page.getByText(`Azure account ${connected ? 'connected' : 'not connected'}.`, {exact: true}).waitFor()
-  const api = (page, action) => page.evaluate(async action => {
-    const response = await fetch(`/api/azure-auth/${action}`, {method: ['status', 'refresh'].includes(action) ? 'GET' : 'POST'})
+  const api = (page, action, body) => page.evaluate(async ({action, body}) => {
+    const response = await fetch(`/api/azure-auth/${action}`, {
+      method: ['status', 'refresh'].includes(action) ? 'GET' : 'POST',
+      ...(body && {headers: {'content-type': 'application/json'}, body: JSON.stringify(body)}),
+    })
     return {status: response.status, text: await response.text()}
-  }, action)
+  }, {action, body})
   async function sharedSession(previous) {
     return waitFor('both Consumers must see the same new session', async () => {
       const rows = await p.journal()
@@ -614,14 +617,14 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
       assert.equal(await page.getByText('First subscription', {exact: true}).count(), 0)
     })
 
-    await t.test('both Consumers share host credentials without exposing CLI output', async () => {
+    await t.test('both Consumers share host credentials and retry after tenant recovery without exposing CLI output', async () => {
       const page = connectedPage
       const tenant = 'aaaaaaaa-0000-0000-0000-000000000001'
       const bearer = 'private-test-bearer'
       const rawError = 'private-test-cli-error'
-      const setToken = async token => {
+      const setToken = async (token, login) => {
         await writeFile(`${fakeAccount}.next`, JSON.stringify({
-          name: 'private-primary@example.invalid', id: tenant, subscription: tenant, token,
+          name: 'private-primary@example.invalid', id: tenant, subscription: tenant, token, login,
         }))
         await rename(`${fakeAccount}.next`, fakeAccount)
       }
@@ -645,10 +648,25 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
 
       // End that session so the next Consumer request goes to the CLI again.
       await api(page, 'disconnect')
-      await setToken({stderr: `AADSTS50076: ${rawError}`})
-      assert.equal(JSON.parse((await api(page, 'connect')).text).connected, true)
+      await setToken({stderr: `AADSTS50076: ${rawError}`}, {result: {
+        name: 'private-primary@example.invalid', id: tenant, subscription: tenant, token: {value: bearer},
+      }})
+      const {connectionId: sessionId} = JSON.parse((await api(page, 'connect')).text)
+      assert.ok(sessionId)
+      assert.equal((await api(page, 'recover-tenant', {sessionId, tenantId: 'invalid'})).status, 400)
+      assert.equal((await api(page, 'recover-tenant', {sessionId, tenantId: tenant})).status, 409)
       assert.deepEqual(await requestTokens([consumerA], 'arm'), [{status: 502, text: '{"code":"reauth-required"}'}])
       const accountResponses = (await api(page, 'status')).text + (await api(page, 'refresh')).text
+      await button(page, 'Refresh').click()
+      await page.getByText('Tenant needs reauthentication.', {exact: true}).waitFor()
+      await button(page, 'Reauthenticate tenant').click()
+      await waitFor('both Consumers retry successfully after tenant recovery', async () => {
+        const events = (await p.journal()).filter(row => row.event === 'tenant-recovered')
+        return [consumerA, consumerB].every(({id}) => events.some(row => row.consumer === id
+          && row.sessionId === sessionId && row.tenantId === tenant && row.retrySucceeded))
+      })
+      await button(page, 'Reauthenticate tenant').waitFor({state: 'hidden'})
+      assert.equal(JSON.parse((await api(page, 'status')).text).connectionId, sessionId)
       const journal = JSON.stringify(await p.journal())
       const patch = await p.patch()
       assert.equal(patch, saved)
