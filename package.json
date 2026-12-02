@@ -22,7 +22,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/build-client.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test test/inventory.test.mjs test/installation.test.mjs",
+    "test": "npm run build && node --test test/*.test.mjs",
     "test:release": "node --test --test-name-pattern='packed release candidate' test/installation.test.mjs",
     "prepack": "npm run typecheck && npm run build"
   },

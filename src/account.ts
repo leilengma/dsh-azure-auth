@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
-import {checkAccount, inspectCli, listInventory, loginCli, terminalLoginCommand, type CliCheck} from './cli.js';
-import {AZURE_AUTH_CONTRACT_VERSION, isAzureAuthError, type AzureAuthErrorCode, type AzureSession} from './contract.js';
+import {acquireToken, checkAccount, inspectCli, isTokenResource, listInventory, loginCli, normalizeGuid, terminalLoginCommand, type CliCheck} from './cli.js';
+import {AZURE_AUTH_CONTRACT_VERSION, isAzureAuthError, type AzureAuthErrorCode, type AzureResource, type AzureSession, type AzureToken} from './contract.js';
 import type {AccountStatus, LoginProblem} from './panel-state.js';
 
 export interface AccountSettings {
@@ -21,11 +21,20 @@ interface AccountOptions {
 type Change = {kind: 'connect' | 'disconnect' | 'login' | 'check-terminal-login'} | {kind: 'path'; azPath: string};
 type SignIn = {kind: 'running'} | {kind: 'failed'; problem: LoginProblem; terminalPath?: string};
 
-function sessionError(code: AzureAuthErrorCode, message: string) {
-  return Object.assign(new Error(message), {name: 'AzureAuthError', code});
+function sessionError(code: AzureAuthErrorCode, message: string, tenantId?: string) {
+  return Object.assign(new Error(message), {name: 'AzureAuthError', code, ...(tenantId && {tenantId})});
 }
 
 type VerifiedCli = Extract<CliCheck, {kind: 'verified'}>;
+const tokenKey = (tenantId: string, resource: AzureResource) => `${tenantId}:${resource}`;
+
+function waitForToken(work: Promise<AzureToken>, signal: AbortSignal): Promise<AzureToken> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, {once: true});
+    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
 
 export function createAccount(options: AccountOptions) {
   let settings = options.read();
@@ -42,6 +51,45 @@ export function createAccount(options: AccountOptions) {
   function createSession(cli: VerifiedCli) {
     const lifetime = new AbortController();
     const ended = sessionError('session-ended', 'The Azure connection has ended.');
+    const tokens = new Map<string, AzureToken>();
+    const requests = new Map<string, Promise<AzureToken>>();
+    let precheck: Promise<void> | undefined;
+
+    async function verify(signal: AbortSignal) {
+      const result = await checkAccount(cli, signal);
+      sync();
+      signal.throwIfAborted();
+      // An overlapping status check may have sampled a different account
+      // even when this newer verification confirms the existing session.
+      if (check) invalidateCheck();
+      if (result.kind === 'cli-error') {
+        tokens.clear();
+        throw sessionError('cli-error', 'Could not verify the Azure CLI account.');
+      }
+      if (result.kind !== 'verified' || result.identity !== cli.identity) {
+        publish(result.kind === 'verified' ? result : undefined);
+        throw ended;
+      }
+    }
+
+    async function readToken(key: string, tenantId: string, resource: AzureResource) {
+      const {signal} = lifetime;
+      // Account verification before cache lookup can be shared across Resources.
+      await (precheck ??= verify(signal).finally(() => { precheck = undefined; }));
+      signal.throwIfAborted();
+      const cached = tokens.get(key);
+      if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached;
+      tokens.delete(key);
+      const result = await acquireToken(cli.path, tenantId, resource, signal);
+      // This check needs to start after the CLI finishes, not join the precheck.
+      await verify(signal);
+      signal.throwIfAborted();
+      if ('code' in result) throw sessionError(result.code, 'Could not acquire an Azure access token.', tenantId);
+      if (result.token.expiresAt <= Date.now()) throw sessionError('cli-error', 'The Azure access token expired.', tenantId);
+      tokens.set(key, result.token);
+      return result.token;
+    }
+
     const session: AzureSession = Object.freeze<AzureSession>({
       id: randomUUID(),
       signal: lifetime.signal,
@@ -49,33 +97,49 @@ export function createAccount(options: AccountOptions) {
         sync();
         lifetime.signal.throwIfAborted();
         const signal = AbortSignal.any([lifetime.signal, caller]);
-        async function verify() {
-          const result = await checkAccount(cli, signal);
-          sync();
-          signal.throwIfAborted();
-          // An overlapping status check may have sampled a different account
-          // even when this newer verification confirms the existing session.
-          if (check) invalidateCheck();
-          if (result.kind !== 'verified' || result.identity !== cli.identity) {
-            publish(result.kind === 'verified' ? result : undefined);
-            throw ended;
-          }
-        }
-        await verify();
+        await verify(signal);
         const inventory = await listInventory(cli.path, cli.identity, signal);
-        await verify();
+        await verify(signal);
         signal.throwIfAborted();
         if (!inventory) throw sessionError('cli-error', 'Could not read the Azure CLI subscription inventory.');
         return inventory;
       },
-      async getToken(_tenantId, _resource, signal) {
+      async getToken(tenant, resource, caller) {
+        sync();
         lifetime.signal.throwIfAborted();
-        signal.throwIfAborted();
-        throw sessionError('cli-error', 'This Azure Account release does not provide tokens.');
+        caller.throwIfAborted();
+        const tenantId = normalizeGuid(tenant);
+        if (!tenantId || !isTokenResource(resource)) {
+          throw sessionError('invalid-request', 'Expected a tenant GUID and a supported Azure Resource.');
+        }
+        const signal = AbortSignal.any([lifetime.signal, caller]);
+        const key = tokenKey(tenantId, resource);
+        // Shared work belongs to the session, not to whichever Consumer arrived first.
+        let work = requests.get(key);
+        if (!work) {
+          work = readToken(key, tenantId, resource).finally(() => requests.delete(key));
+          requests.set(key, work);
+        }
+        try {
+          return await waitForToken(work, signal);
+        } finally {
+          sync();
+          signal.throwIfAborted();
+        }
       },
-      invalidateToken: () => {},
+      invalidateToken(token) {
+        const key = tokenKey(token.tenantId, token.resource);
+        if (tokens.get(key) === token) tokens.delete(key);
+      },
     });
-    return {session, end: () => lifetime.abort(ended)};
+    return {
+      session,
+      end() {
+        tokens.clear();
+        requests.clear();
+        lifetime.abort(ended);
+      },
+    };
   }
 
   function publish(result?: VerifiedCli) {

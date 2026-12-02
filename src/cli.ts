@@ -4,7 +4,7 @@ import {constants} from 'node:fs';
 import {access, stat} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {delimiter, isAbsolute, join, resolve} from 'node:path';
-import type {AzureSubscription, AzureTenant} from './contract.js';
+import type {AzureResource, AzureSubscription, AzureTenant, AzureToken} from './contract.js';
 import type {LoginProblem} from './panel-state.js';
 
 const commonPaths = ['/opt/homebrew/bin/az', '/usr/local/bin/az', '/usr/bin/az', '/bin/az'];
@@ -14,6 +14,7 @@ const profileDir = resolve(process.env.AZURE_CONFIG_DIR || join(homedir(), '.azu
 const profileEnv = {AZURE_CONFIG_DIR: profileDir, AZURE_EXTENSION_USE_DYNAMIC_INSTALL: 'no'};
 const loginEnv = {AZURE_CORE_LOGIN_EXPERIENCE_V2: 'off'};
 const noBrowser = /found no browser in current environment|to sign in, use a web browser to open the page/i;
+const loginRequired = /please run ['"`]?az login['"`]? to (?:setup account|log in)/i;
 
 interface CliExecutable {path: string; version: string}
 
@@ -138,7 +139,7 @@ export async function checkAccount({path, version}: CliExecutable, signal: Abort
   const account = await run(path, accountArgs, signal);
   if (account.kind !== 'exited' || account.code === null) return {kind: 'cli-error'};
   if (account.code !== 0) {
-    const signedOut = /please run ['"`]?az login['"`]? to (?:setup account|log in)/i.test(`${account.stderr}\n${account.stdout}`);
+    const signedOut = loginRequired.test(`${account.stderr}\n${account.stdout}`);
     return signedOut ? {kind: 'signed-out', path, version} : {kind: 'cli-error'};
   }
   try {
@@ -156,9 +157,47 @@ export async function checkAccount({path, version}: CliExecutable, signal: Abort
   }
 }
 
-function guid(value: unknown): string | undefined {
+export function normalizeGuid(value: unknown): string | undefined {
   return typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
     ? value.toLowerCase() : undefined;
+}
+
+const tokenAudiences = {
+  arm: 'https://management.azure.com/',
+  'cognitive-services': 'https://cognitiveservices.azure.com',
+} satisfies Record<AzureResource, string>;
+
+export function isTokenResource(value: unknown): value is AzureResource {
+  return typeof value === 'string' && Object.hasOwn(tokenAudiences, value);
+}
+
+type TokenResult = {token: AzureToken} | {code: 'signed-out' | 'reauth-required' | 'no-access-in-tenant' | 'cli-error'};
+
+export async function acquireToken(path: string, tenantId: string, resource: AzureResource, signal: AbortSignal): Promise<TokenResult> {
+  const result = await run(path, [
+    'account', 'get-access-token', '--tenant', tenantId, '--resource', tokenAudiences[resource], '--output', 'json', '--only-show-errors',
+  ], signal);
+  if (result.kind !== 'exited' || result.code === null) return {code: 'cli-error'};
+  if (result.code !== 0) {
+    const output = `${result.stderr}\n${result.stdout}`;
+    if (/\bAADSTS(?:50020|500011|90072)\b/i.test(output)) return {code: 'no-access-in-tenant'};
+    if (/\b(?:AADSTS(?:50076|50079|50078|53003|700082|70043|50173)|interaction_required)\b/i.test(output)) {
+      return {code: 'reauth-required'};
+    }
+    if (loginRequired.test(output)) return {code: 'signed-out'};
+    return {code: 'cli-error'};
+  }
+  let value: unknown;
+  try { value = JSON.parse(result.stdout); } catch { return {code: 'cli-error'}; }
+  if (!value || typeof value !== 'object' || !('tenant' in value) || normalizeGuid(value.tenant) !== tenantId
+    || !('tokenType' in value) || value.tokenType !== 'Bearer'
+    || !('accessToken' in value) || typeof value.accessToken !== 'string' || !/^[A-Za-z0-9._~+/-]+=*$/.test(value.accessToken)
+    || !('expires_on' in value) || typeof value.expires_on !== 'number') return {code: 'cli-error'};
+  const expiresAt = value.expires_on * 1000;
+  if (!Number.isSafeInteger(value.expires_on) || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) {
+    return {code: 'cli-error'};
+  }
+  return {token: Object.freeze({value: value.accessToken, expiresAt, tenantId, resource})};
 }
 
 export async function listInventory(path: string, identity: string, signal: AbortSignal): Promise<AzureTenant[] | undefined> {
@@ -172,8 +211,8 @@ export async function listInventory(path: string, identity: string, signal: Abor
     if (!row || typeof row !== 'object' || !('state' in row) || row.state !== 'Enabled'
       || !('cloudName' in row) || row.cloudName !== 'AzureCloud'
       || !('user' in row) || parseCliUser(row.user)?.identity !== identity) continue;
-    const tenantId = 'tenantId' in row && guid(row.tenantId);
-    const subscriptionId = 'id' in row && guid(row.id);
+    const tenantId = 'tenantId' in row && normalizeGuid(row.tenantId);
+    const subscriptionId = 'id' in row && normalizeGuid(row.id);
     const name = 'name' in row && typeof row.name === 'string' ? row.name : undefined;
     if (!tenantId || !subscriptionId) continue;
     // Azure CLI can represent tenant-only logins as synthetic subscriptions.
