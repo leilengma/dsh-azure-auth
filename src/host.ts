@@ -89,6 +89,9 @@ export function apply(ctx: Context, config: LiveConfig): void {
       const routes = [
         route('status', account.status),
         route('connect', () => account.change({kind: 'connect'})),
+        route('login', account.startLogin),
+        route('cancel-login', account.cancelLogin),
+        route('check-terminal-login', () => account.change({kind: 'check-terminal-login'})),
         route('disconnect', () => account.change({kind: 'disconnect'})),
         route('az-path', async request => {
           const body: unknown = await request.json().catch(() => undefined);

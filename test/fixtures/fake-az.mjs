@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
-import {appendFileSync, readFileSync} from 'node:fs'
+import {appendFileSync, existsSync, readFileSync, writeFileSync} from 'node:fs'
+import {setTimeout as delay} from 'node:timers/promises'
 
-const read = () => JSON.parse(readFileSync(process.env.AZURE_AUTH_FAKE_ACCOUNT, 'utf8'))
+const accountFile = process.env.AZURE_AUTH_FAKE_ACCOUNT
+const read = () => JSON.parse(readFileSync(accountFile, 'utf8'))
 const args = process.argv.slice(2)
 const account = args[0] === 'account' ? read() : undefined
-appendFileSync(process.env.AZURE_AUTH_FAKE_LOG, JSON.stringify({path: process.argv[1], args, pid: process.pid}) + '\n')
+appendFileSync(process.env.AZURE_AUTH_FAKE_LOG, JSON.stringify({
+  path: process.argv[1], args, pid: process.pid, configDir: process.env.AZURE_CONFIG_DIR,
+}) + '\n')
 switch (args.join(' ')) {
   case '--version':
     console.log('azure-cli 2.80.0')
@@ -35,6 +39,25 @@ switch (args.join(' ')) {
         user: {name, type: 'user'}, id: subscription, tenantId: id, environmentName: 'AzureCloud',
       }))
     }
+    break
+  }
+  case 'account list --all --output json --only-show-errors':
+    console.log(JSON.stringify(account.subscriptions ?? []))
+    break
+  case 'login --output none':
+  case 'login --use-device-code --output none': {
+    const {login} = read()
+    if (!login) {
+      process.exitCode = 2
+      break
+    }
+    if (login.noBrowser && !args.includes('--use-device-code')) {
+      process.stderr.write('Found no browser in ')
+      await delay(30)
+      process.stderr.write('current environment: private-device-code\n')
+    }
+    while (login.gate && !existsSync(login.gate)) await delay(20)
+    writeFileSync(accountFile, JSON.stringify(login.result))
     break
   }
   default:

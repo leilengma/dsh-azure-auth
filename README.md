@@ -1,5 +1,5 @@
 # dsh-azure-auth
-Azure Account settings plugin for DeepSeek Harness. Connect an account already signed in to Azure CLI and share one session across Consumers in the same profile. Interactive sign-in, tenant inventory, and token acquisition are not yet available.
+Azure Account settings plugin for DeepSeek Harness. Connect an existing Azure CLI account or sign in from Azure Account, then share one session across Consumers in the same Harness profile. Tenant inventory and token acquisition are not yet available.
 
 - [Plugin communication and TypeScript contract (v1)](docs/contract.md)
 - [Implementation plan and acceptance tests](docs/specs/azure-auth-plugin.md)
@@ -22,11 +22,13 @@ dsh web
 
 This tarball is a local integration artifact, not a registry release.
 
-## Connect an existing Azure CLI account
+## Connect or sign in to Azure CLI
 
 Open **Azure Account**. Leave the path blank to search absolute entries in `PATH` and common locations on the Harness host, or **Save path** with an absolute path to a trusted, directly executable Azure CLI on macOS or Linux. An invalid explicit path never falls back. This setting controls which executable runs on the host: only grant access to this Harness profile to people you trust to choose what runs there.
 
-Click **Connect** to verify the CLI's selected Azure public-cloud user account. If the CLI is signed out, sign in using Azure CLI on the Harness host, then try again. **Check Azure CLI** rechecks the account without starting sign-in. Only the path and connection intent are saved; on restart the plugin verifies the configured CLI again before exposing a session. Existing bridge settings are not migrated.
+Click **Connect** to verify the CLI's selected Azure public-cloud user account. If Azure CLI is signed out, click **Sign in** to open a browser on the Harness host. **Cancel sign-in** stops the pending CLI process; it does not sign out an account in Azure CLI. If the host cannot open a browser, run the displayed device-code command in a terminal on that host, then choose **Verify terminal sign-in**. Both sign-in paths check for an empty CLI profile before starting; if the profile already has subscriptions, use **Connect** once Azure CLI has a verifiable account. Avoid running changes to the same Azure CLI profile concurrently.
+
+**Check Azure CLI** rechecks the account without starting sign-in. Only the path and connection intent are saved; on restart the plugin verifies the configured CLI again before exposing a session. Existing bridge settings are not migrated.
 
 **Disconnect** ends the connection for every Consumer but does not sign you out of Azure CLI or change your default subscription. Saving a different path also ends the connection; click **Connect** to use the new path.
 
@@ -45,4 +47,4 @@ Import only `dsh-azure-auth/contract`. The [standalone Consumer fixture](test/fi
 
 For an installed bridge smoke test, add the packed Consumer to the **same profile** as Azure Account (`dsh plugin --profile web add /absolute/path/to/consumer.tgz -w`). The Consumer's npm dependency does not replace the direct profile install. Only the provider's bundle inserts `azure-auth`, and the Consumer's bundle inserts only itself. Keep both local tarballs available during local installation; replace the local dependency reference with a distributable one before releasing the bridge.
 
-Run `npm run test:release` to pack and install the provider with two Consumers and verify the connection lifecycle against a fake Azure CLI. The test needs `dsh` and Chrome; set `DSH_BIN` or `CHROMIUM_BIN` to override the executables. `npm test` also runs the earlier, synthetic [installation spike](docs/installation-spike.md).
+Run `npm run test:release` to pack and install the provider with two Consumers and verify the connection lifecycle, including interactive sign-in, cancellation, terminal fallback, and the empty-profile guard, against a fake Azure CLI. The test needs `dsh` and Chrome; set `DSH_BIN` or `CHROMIUM_BIN` to override the executables. `npm test` also runs the earlier, synthetic [installation spike](docs/installation-spike.md).
