@@ -2,16 +2,21 @@
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {appendFileSync, existsSync, readFileSync, writeFileSync} from 'node:fs'
+import {basename, dirname, join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 
-const accountFile = process.env.AZURE_AUTH_FAKE_ACCOUNT
-const read = () => JSON.parse(readFileSync(accountFile, 'utf8'))
+const primaryFile = process.env.AZURE_AUTH_FAKE_ACCOUNT
+const dir = process.env.AZURE_CONFIG_DIR
+const isolated = dir && basename(dirname(dir)).startsWith('dsh-azure-tenant-')
+const accountFile = isolated ? join(dir, 'account.json') : primaryFile
+const read = () => existsSync(accountFile) ? JSON.parse(readFileSync(accountFile, 'utf8')) : {}
 const args = process.argv.slice(2)
 const account = args[0] === 'account' ? read() : undefined
 appendFileSync(process.env.AZURE_AUTH_FAKE_LOG, JSON.stringify({
   path: process.argv[1], args, pid: process.pid, configDir: process.env.AZURE_CONFIG_DIR,
 }) + '\n')
-switch (args.join(' ')) {
+const tenantLogin = args[0] === 'login' && args[1] === '--tenant'
+switch ((tenantLogin ? [args[0], ...args.slice(3).filter(arg => arg !== '--allow-no-subscriptions')] : args).join(' ')) {
   case '--version':
     console.log('azure-cli 2.80.0')
     break
@@ -50,8 +55,8 @@ switch (args.join(' ')) {
     break
   case 'login --output none':
   case 'login --use-device-code --output none': {
-    const {login} = read()
-    if (!login) {
+    const {login} = tenantLogin ? JSON.parse(readFileSync(primaryFile, 'utf8')) : read()
+    if (!login || (tenantLogin && !isolated)) {
       process.exitCode = 2
       break
     }
@@ -59,6 +64,7 @@ switch (args.join(' ')) {
       process.stderr.write('Found no browser in ')
       await delay(30)
       process.stderr.write('current environment: private-device-code\n')
+      await delay(2000) // Simulate waiting for device-code sign-in until the host stops the process.
     }
     while (login.gate && !existsSync(login.gate)) await delay(20)
     writeFileSync(accountFile, JSON.stringify(login.result))

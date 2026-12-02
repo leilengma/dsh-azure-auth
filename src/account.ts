@@ -1,7 +1,11 @@
 import {randomUUID} from 'node:crypto';
-import {acquireToken, checkAccount, inspectCli, isTokenResource, listInventory, loginCli, normalizeGuid, terminalLoginCommand, type CliCheck} from './cli.js';
+import {
+  acquireToken, checkAccount, createTenantProfile, inspectCli, isTokenResource, listInventory, loginCli,
+  loginTenant, normalizeGuid, removeTenantProfile, retireTenantCommand, terminalLoginCommand, terminalTenantCommand,
+  type CliCheck, type TenantProfile,
+} from './cli.js';
 import {AZURE_AUTH_CONTRACT_VERSION, isAzureAuthError, type AzureAuthErrorCode, type AzureResource, type AzureSession, type AzureToken} from './contract.js';
-import type {AccountStatus, LoginProblem} from './panel-state.js';
+import type {AccountStatus, LoginProblem, TenantRecoveryStatus} from './panel-state.js';
 
 export interface AccountSettings {
   azPath: string;
@@ -10,15 +14,22 @@ export interface AccountSettings {
 
 export class SettingsUnavailable extends Error {}
 export class ChangeSuperseded extends Error {}
+export class TenantRecoveryUnavailable extends Error {
+  override name = 'TenantRecoveryUnavailable';
+}
 
 interface AccountOptions {
   read(): AccountSettings;
   writable(): boolean;
   save(patch: Partial<AccountSettings>): Promise<void>;
   changed(session: AzureSession | undefined): void;
+  recovered?(sessionId: string, tenantId: string): void;
 }
 
-type Change = {kind: 'connect' | 'disconnect' | 'login' | 'check-terminal-login'} | {kind: 'path'; azPath: string};
+type Change = {kind: 'connect' | 'login' | 'check-terminal-login'} | {kind: 'path'; azPath: string}
+  | {kind: 'disconnect'; identityError?: ReturnType<typeof sessionError>};
+export type RecoveryMode = 'browser' | 'terminal';
+type RecoveryAttempt = {tenantId: string; running: boolean; profile?: TenantProfile; problem?: LoginProblem};
 type SignIn = {kind: 'running'} | {kind: 'failed'; problem: LoginProblem; terminalPath?: string};
 
 function sessionError(code: AzureAuthErrorCode, message: string, tenantId?: string) {
@@ -40,7 +51,7 @@ export function createAccount(options: AccountOptions) {
   let settings = options.read();
   let enabled = settings.connection === 'enabled';
   let generation = new AbortController();
-  let active: (ReturnType<typeof createSession> & {path: string; identity: string}) | undefined;
+  let active: (ReturnType<typeof createSession> & VerifiedCli) | undefined;
   let check: Promise<CliCheck> | undefined;
   let signIn: SignIn | undefined;
   let writes = Promise.resolve();
@@ -53,7 +64,23 @@ export function createAccount(options: AccountOptions) {
     const ended = sessionError('session-ended', 'The Azure connection has ended.');
     const tokens = new Map<string, AzureToken>();
     const requests = new Map<string, Promise<AzureToken>>();
+    const marks = new Map<string, Set<AzureResource>>();
+    const profiles = new Map<string, TenantProfile>();
+    let attempt: RecoveryAttempt | undefined;
     let precheck: Promise<void> | undefined;
+
+    function clearTenantTokens(tenantId: string) {
+      for (const [key, token] of tokens) if (token.tenantId === tenantId) tokens.delete(key);
+    }
+
+    function mark(tenantId: string, resource: AzureResource) {
+      let resources = marks.get(tenantId);
+      if (!resources) {
+        marks.set(tenantId, resources = new Set());
+        clearTenantTokens(tenantId);
+      }
+      resources.add(resource);
+    }
 
     async function verify(signal: AbortSignal) {
       const result = await checkAccount(cli, signal);
@@ -72,22 +99,139 @@ export function createAccount(options: AccountOptions) {
       }
     }
 
+    function requireTenantAccount(result: CliCheck, tenantId: string) {
+      lifetime.signal.throwIfAborted();
+      if (result.kind === 'unsupported-account' || (result.kind === 'verified' && result.identity !== cli.identity)) {
+        const error = sessionError('signed-out', 'The isolated Azure CLI account changed.', tenantId);
+        void change({kind: 'disconnect', identityError: error}).catch(() => {});
+        throw error;
+      }
+      if (result.kind === 'cli-error') throw sessionError('cli-error', 'Could not verify the isolated Azure CLI account.', tenantId);
+      if (result.kind !== 'verified' || result.tenantId !== tenantId) {
+        throw sessionError('reauth-required', 'Could not verify the isolated Azure CLI account.', tenantId);
+      }
+    }
+
+    function checkTokenAccount(result: CliCheck, tenantId: string, resource: AzureResource) {
+      try {
+        requireTenantAccount(result, tenantId);
+      } catch (error) {
+        if (isAzureAuthError(error) && error.code === 'reauth-required') mark(tenantId, resource);
+        throw error;
+      }
+    }
+
     async function readToken(key: string, tenantId: string, resource: AzureResource) {
       const {signal} = lifetime;
       // Account verification before cache lookup can be shared across Resources.
       await (precheck ??= verify(signal).finally(() => { precheck = undefined; }));
-      signal.throwIfAborted();
-      const cached = tokens.get(key);
-      if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached;
-      tokens.delete(key);
-      const result = await acquireToken(cli.path, tenantId, resource, signal);
-      // This check needs to start after the CLI finishes, not join the precheck.
-      await verify(signal);
-      signal.throwIfAborted();
-      if ('code' in result) throw sessionError(result.code, 'Could not acquire an Azure access token.', tenantId);
-      if (result.token.expiresAt <= Date.now()) throw sessionError('cli-error', 'The Azure access token expired.', tenantId);
-      tokens.set(key, result.token);
-      return result.token;
+      for (;;) {
+        signal.throwIfAborted();
+        const profile = profiles.get(tenantId);
+        if (profile) {
+          const checked = await checkAccount(cli, signal, profile.configDir);
+          sync();
+          signal.throwIfAborted();
+          if (profiles.get(tenantId) !== profile) continue;
+          checkTokenAccount(checked, tenantId, resource);
+        }
+        const cached = tokens.get(key);
+        if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached;
+        tokens.delete(key);
+        const result = await acquireToken(cli.path, tenantId, resource, signal, profile?.configDir);
+        // Start postchecks after acquisition, and never publish a result from a superseded profile.
+        const checked = profile && await checkAccount(cli, signal, profile.configDir);
+        await verify(signal);
+        signal.throwIfAborted();
+        if (profiles.get(tenantId) !== profile) continue;
+        if (checked) checkTokenAccount(checked, tenantId, resource);
+        if ('code' in result) {
+          if (result.code === 'reauth-required') mark(tenantId, resource);
+          throw sessionError(result.code, 'Could not acquire an Azure access token.', tenantId);
+        }
+        if (result.token.expiresAt <= Date.now()) throw sessionError('cli-error', 'The Azure access token expired.', tenantId);
+        marks.delete(tenantId);
+        if (attempt?.tenantId === tenantId && !attempt.running) {
+          removeTenantProfile(attempt.profile);
+          attempt = undefined;
+        }
+        tokens.set(key, result.token);
+        return result.token;
+      }
+    }
+
+    async function finishRecovery(current: RecoveryAttempt, resources: Set<AzureResource>, mode: RecoveryMode) {
+      const {signal} = lifetime;
+      const terminal = mode === 'terminal';
+      try {
+        await verify(signal);
+        const profile = current.profile ??= await createTenantProfile();
+        signal.throwIfAborted();
+        if (!terminal) {
+          current.problem = await loginTenant(cli.path, current.tenantId, profile, signal);
+          if (current.problem) return;
+        }
+        let verifiedProfile = profile;
+        const proven = new Set<AzureResource>();
+        do {
+          requireTenantAccount(await checkAccount(cli, signal, verifiedProfile.configDir), current.tenantId);
+          // Account metadata alone does not prove that the profile can issue tokens.
+          for (const resource of resources) {
+            if (proven.has(resource)) continue;
+            const proof = await acquireToken(cli.path, current.tenantId, resource, signal, verifiedProfile.configDir);
+            if ('code' in proof || proof.token.expiresAt <= Date.now()) throw new TenantRecoveryUnavailable();
+            proven.add(resource);
+          }
+          // Retire the copyable command before using this profile for credentials.
+          if (terminal && verifiedProfile === profile) current.profile = verifiedProfile = await retireTenantCommand(profile);
+          const checked = await checkAccount(cli, signal, verifiedProfile.configDir);
+          await verify(signal);
+          requireTenantAccount(checked, current.tenantId);
+          if (marks.get(current.tenantId) !== resources) return;
+          // Another Resource may have failed while the account checks were in flight.
+        } while (proven.size !== resources.size);
+        removeTenantProfile(profiles.get(current.tenantId));
+        profiles.set(current.tenantId, verifiedProfile);
+        current.profile = undefined;
+        clearTenantTokens(current.tenantId);
+        marks.delete(current.tenantId);
+        attempt = undefined;
+        options.recovered?.(session.id, current.tenantId);
+      } catch {
+        if (!signal.aborted) current.problem = terminal ? 'terminal-unverified' : 'failed';
+      } finally {
+        current.running = false;
+        if (signal.aborted || marks.get(current.tenantId) !== resources || current.problem === 'cancelled') {
+          removeTenantProfile(current.profile);
+          current.profile = undefined;
+          if (attempt === current && current.problem !== 'cancelled') attempt = undefined;
+        }
+      }
+    }
+
+    function terminalCommand(current: RecoveryAttempt): string | undefined {
+      if (!current.profile || !current.problem || !['browser-unavailable', 'timed-out', 'failed', 'terminal-unverified'].includes(current.problem)) return;
+      return terminalTenantCommand(cli.path, current.tenantId, current.profile);
+    }
+
+    function recover(tenantId: string, mode: RecoveryMode) {
+      const terminal = mode === 'terminal';
+      const resources = marks.get(tenantId);
+      if (!resources || attempt?.running || (terminal && (attempt?.tenantId !== tenantId || !terminalCommand(attempt)))) {
+        throw new TenantRecoveryUnavailable();
+      }
+      const profile = terminal ? attempt?.profile : undefined;
+      if (!terminal) removeTenantProfile(attempt?.profile);
+      attempt = {tenantId, running: true, profile};
+      void finishRecovery(attempt, resources, mode);
+    }
+
+    function recoveryStatus(): TenantRecoveryStatus[] {
+      return Array.from(marks.keys(), tenantId => {
+        if (attempt?.tenantId !== tenantId) return {tenantId};
+        if (attempt.running) return {tenantId, running: true};
+        return {tenantId, problem: attempt.problem, terminalCommand: terminalCommand(attempt)};
+      });
     }
 
     const session: AzureSession = Object.freeze<AzureSession>({
@@ -95,18 +239,22 @@ export function createAccount(options: AccountOptions) {
       signal: lifetime.signal,
       async inventory(caller) {
         sync();
-        lifetime.signal.throwIfAborted();
+        if (lifetime.signal.aborted) throw ended;
         const signal = AbortSignal.any([lifetime.signal, caller]);
-        await verify(signal);
-        const inventory = await listInventory(cli.path, cli.identity, signal);
-        await verify(signal);
-        signal.throwIfAborted();
-        if (!inventory) throw sessionError('cli-error', 'Could not read the Azure CLI subscription inventory.');
-        return inventory;
+        try {
+          await verify(signal);
+          const inventory = await listInventory(cli.path, cli.identity, signal);
+          await verify(signal);
+          signal.throwIfAborted();
+          if (!inventory) throw sessionError('cli-error', 'Could not read the Azure CLI subscription inventory.');
+          return inventory;
+        } finally {
+          if (signal.aborted) throw signal.reason === lifetime.signal.reason ? ended : signal.reason;
+        }
       },
       async getToken(tenant, resource, caller) {
         sync();
-        lifetime.signal.throwIfAborted();
+        if (lifetime.signal.aborted) throw ended;
         caller.throwIfAborted();
         const tenantId = normalizeGuid(tenant);
         if (!tenantId || !isTokenResource(resource)) {
@@ -134,20 +282,27 @@ export function createAccount(options: AccountOptions) {
     });
     return {
       session,
-      end() {
+      recoveryStatus,
+      recover,
+      end(reason = ended) {
+        marks.clear();
         tokens.clear();
         requests.clear();
-        lifetime.abort(ended);
+        lifetime.abort(reason);
+        removeTenantProfile(attempt?.profile);
+        attempt = undefined;
+        for (const profile of profiles.values()) removeTenantProfile(profile);
+        profiles.clear();
       },
     };
   }
 
-  function publish(result?: VerifiedCli) {
+  function publish(result?: VerifiedCli, reason?: ReturnType<typeof sessionError>) {
     if (result ? active?.path === result.path && active.identity === result.identity : !active) return;
     const previous = active;
-    const next = result && {...createSession(result), path: result.path, identity: result.identity};
+    const next = result && {...createSession(result), ...result};
     active = next;
-    previous?.end();
+    previous?.end(reason);
     // Abort listeners can run synchronously and initiate another transition.
     if (active === next) options.changed(next?.session);
   }
@@ -158,10 +313,10 @@ export function createAccount(options: AccountOptions) {
     check = undefined;
   }
 
-  function retire() {
+  function retire(reason?: ReturnType<typeof sessionError>) {
     invalidateCheck();
     signIn = undefined;
-    publish();
+    publish(undefined, reason);
   }
 
   function sync() {
@@ -212,7 +367,7 @@ export function createAccount(options: AccountOptions) {
     try {
       const inventory = await session.inventory(signal);
       if (active?.session !== session) throw new ChangeSuperseded();
-      return {...next, inventory};
+      return {...next, inventory, tenantRecovery: active.recoveryStatus()};
     } catch (error) {
       if (active?.session !== session) throw new ChangeSuperseded();
       if (isAzureAuthError(error) && error.code === 'cli-error') return {...next, inventoryUnavailable: true};
@@ -224,7 +379,7 @@ export function createAccount(options: AccountOptions) {
     return {
       azPath: settings.azPath,
       connected: active !== undefined,
-      ...(active && {connectionId: active.session.id}),
+      ...(active && {connectionId: active.session.id, tenantRecovery: active.recoveryStatus()}),
       wantsConnection: enabled,
       writable: options.writable(),
       cli: result?.kind === 'verified' ? 'ready' : result?.kind ?? 'signed-out',
@@ -238,16 +393,18 @@ export function createAccount(options: AccountOptions) {
   }
 
   async function change(action: Change): Promise<AccountStatus> {
-    if (disposed || !options.writable()) throw new SettingsUnavailable();
+    const identityError = action.kind === 'disconnect' ? action.identityError : undefined;
+    if (disposed || (!identityError && !options.writable())) throw new SettingsUnavailable();
     sync();
     if (signIn?.kind === 'running' && (action.kind === 'login' || action.kind === 'connect')) return view();
     const terminalPath = signIn?.kind === 'failed' ? signIn.terminalPath : undefined;
     if (action.kind === 'check-terminal-login' && !terminalPath) return status();
     pending++;
-    retire();
+    retire(identityError);
     const {signal} = generation;
     const connecting = action.kind !== 'disconnect' && action.kind !== 'path';
     if (!connecting) enabled = false;
+    if (identityError) signIn = {kind: 'failed', problem: 'identity-changed'};
     if (action.kind === 'login') signIn = {kind: 'running'};
     let failedConnect: CliCheck | undefined;
     const write = writes.then(async () => {
@@ -271,6 +428,7 @@ export function createAccount(options: AccountOptions) {
           return;
         }
       }
+      if (identityError && !options.writable()) return;
       const connection = connecting ? 'enabled' : 'disconnected';
       persisting = true;
       try {
@@ -319,6 +477,15 @@ export function createAccount(options: AccountOptions) {
     return status();
   }
 
+  async function recoverTenant(sessionId: string, tenant: unknown, mode: RecoveryMode): Promise<AccountStatus> {
+    if (disposed || !options.writable()) throw new SettingsUnavailable();
+    sync();
+    const tenantId = normalizeGuid(tenant);
+    if (!tenantId || !active || active.session.id !== sessionId || pending) throw new TenantRecoveryUnavailable();
+    active.recover(tenantId, mode);
+    return view(active);
+  }
+
   function recheck() {
     sync();
     if (!disposed && !pending && enabled && !signIn) void inspect().catch(() => {});
@@ -329,6 +496,7 @@ export function createAccount(options: AccountOptions) {
     status,
     refresh,
     change,
+    recoverTenant,
     startLogin,
     cancelLogin,
     recheck,

@@ -1,8 +1,8 @@
 import {spawn} from 'node:child_process';
-import {createHash} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
-import {access, stat} from 'node:fs/promises';
-import {homedir} from 'node:os';
+import {access, mkdir, mkdtemp, rename, rm, stat} from 'node:fs/promises';
+import {homedir, tmpdir} from 'node:os';
 import {delimiter, isAbsolute, join, resolve} from 'node:path';
 import type {AzureResource, AzureSubscription, AzureTenant, AzureToken} from './contract.js';
 import type {LoginProblem} from './panel-state.js';
@@ -21,7 +21,7 @@ interface CliExecutable {path: string; version: string}
 export type CliCheck =
   | {kind: 'missing' | 'invalid-path' | 'unsupported-platform' | 'cli-error' | 'unsupported-account'}
   | ({kind: 'signed-out'} & CliExecutable)
-  | ({kind: 'verified'; identity: string} & CliExecutable);
+  | ({kind: 'verified'; identity: string; tenantId: string | undefined} & CliExecutable);
 
 type RunResult = {kind: 'exited'; code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string}
   | {kind: 'error' | 'browser-unavailable' | 'timed-out'};
@@ -41,13 +41,13 @@ async function executable(path: string): Promise<boolean> {
   }
 }
 
-function run(path: string, args: string[], signal: AbortSignal, browserLogin = false) {
+function run(path: string, args: string[], signal: AbortSignal, {browserLogin = false, configDir = profileDir} = {}) {
   signal.throwIfAborted();
   return new Promise<RunResult>((resolve, reject) => {
     const child = spawn(path, args, {
       shell: false,
       detached: true,
-      env: {...process.env, ...profileEnv, ...(browserLogin && loginEnv)},
+      env: {...process.env, ...profileEnv, AZURE_CONFIG_DIR: configDir, ...(browserLogin && loginEnv)},
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const stdout: Buffer[] = [];
@@ -135,8 +135,8 @@ function parseCliUser(user: unknown) {
   return {identity};
 }
 
-export async function checkAccount({path, version}: CliExecutable, signal: AbortSignal): Promise<CliCheck> {
-  const account = await run(path, accountArgs, signal);
+export async function checkAccount({path, version}: CliExecutable, signal: AbortSignal, configDir?: string): Promise<CliCheck> {
+  const account = await run(path, accountArgs, signal, {configDir});
   if (account.kind !== 'exited' || account.code === null) return {kind: 'cli-error'};
   if (account.code !== 0) {
     const signedOut = loginRequired.test(`${account.stderr}\n${account.stdout}`);
@@ -151,7 +151,7 @@ export async function checkAccount({path, version}: CliExecutable, signal: Abort
     if (!user) return {kind: 'cli-error'};
     // The CLI's homeTenantId also describes the subscription, not the user.
     const identity = value.environmentName === 'AzureCloud' && user.identity;
-    return identity ? {kind: 'verified', path, version, identity} : {kind: 'unsupported-account'};
+    return identity ? {kind: 'verified', path, version, identity, tenantId: normalizeGuid(value.tenantId)} : {kind: 'unsupported-account'};
   } catch {
     return {kind: 'cli-error'};
   }
@@ -173,10 +173,10 @@ export function isTokenResource(value: unknown): value is AzureResource {
 
 type TokenResult = {token: AzureToken} | {code: 'signed-out' | 'reauth-required' | 'no-access-in-tenant' | 'cli-error'};
 
-export async function acquireToken(path: string, tenantId: string, resource: AzureResource, signal: AbortSignal): Promise<TokenResult> {
+export async function acquireToken(path: string, tenantId: string, resource: AzureResource, signal: AbortSignal, configDir?: string): Promise<TokenResult> {
   const result = await run(path, [
     'account', 'get-access-token', '--tenant', tenantId, '--resource', tokenAudiences[resource], '--output', 'json', '--only-show-errors',
-  ], signal);
+  ], signal, {configDir});
   if (result.kind !== 'exited' || result.code === null) return {code: 'cli-error'};
   if (result.code !== 0) {
     const output = `${result.stderr}\n${result.stdout}`;
@@ -237,16 +237,60 @@ export async function loginCli(configured: string, signal: AbortSignal): Promise
   if (!Array.isArray(subscriptions)) return {cli, problem: 'profile-unverified'};
   if (subscriptions.length) return {cli, problem: 'profile-not-empty'};
 
-  const login = await run(cli.path, ['login', '--output', 'none'], signal, true);
-  if (login.kind === 'browser-unavailable' || login.kind === 'timed-out') return {cli, problem: login.kind};
-  if (login.kind !== 'exited') return {cli, problem: 'failed'};
-  if (login.code !== 0) {
-    const cancelled = login.signal === 'SIGINT' || login.code === 130
-      || /\b(?:user (?:has )?cancell?ed|authentication (?:was )?cancell?ed|keyboardinterrupt)\b/i.test(`${login.stderr}\n${login.stdout}`);
-    return {cli, problem: cancelled ? 'cancelled' : 'failed'};
-  }
+  const problem = await browserSignIn(cli.path, ['login', '--output', 'none'], signal);
+  if (problem) return {cli, problem};
   const verified = await checkAccount(cli, signal);
   return verified.kind === 'verified' ? {cli: verified} : {cli, problem: 'failed'};
+}
+
+async function browserSignIn(path: string, args: string[], signal: AbortSignal, configDir?: string): Promise<LoginProblem | undefined> {
+  const login = await run(path, args, signal, {browserLogin: true, configDir});
+  if (login.kind === 'browser-unavailable' || login.kind === 'timed-out') return login.kind;
+  if (login.kind !== 'exited') return 'failed';
+  if (login.code === 0) return undefined;
+  const cancelled = login.signal === 'SIGINT' || login.code === 130
+    || /\b(?:user (?:has )?cancell?ed|authentication (?:was )?cancell?ed|keyboardinterrupt)\b/i.test(`${login.stderr}\n${login.stdout}`);
+  return cancelled ? 'cancelled' : 'failed';
+}
+
+export interface TenantProfile {root: string; configDir: string}
+
+export async function createTenantProfile(): Promise<TenantProfile> {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-azure-tenant-'));
+  const profile = {root, configDir: join(root, 'sign-in')};
+  try {
+    await mkdir(profile.configDir, {mode: 0o700});
+    return profile;
+  } catch (error) {
+    removeTenantProfile(profile);
+    throw error;
+  }
+}
+
+export function removeTenantProfile(profile?: TenantProfile) {
+  if (profile) void rm(profile.root, {recursive: true, force: true}).catch(() => {});
+}
+
+export async function retireTenantCommand(profile: TenantProfile): Promise<TenantProfile> {
+  const configDir = join(profile.root, randomUUID());
+  await rename(profile.configDir, configDir);
+  return {...profile, configDir};
+}
+
+function tenantLoginArgs(tenantId: string, deviceCode = false) {
+  return ['login', '--tenant', tenantId, '--allow-no-subscriptions', ...(deviceCode ? ['--use-device-code'] : []), '--output', 'none'];
+}
+
+export function loginTenant(path: string, tenantId: string, profile: TenantProfile, signal: AbortSignal) {
+  return browserSignIn(path, tenantLoginArgs(tenantId), signal, profile.configDir);
+}
+
+export function terminalTenantCommand(path: string, tenantId: string, {configDir}: TenantProfile) {
+  const dir = shellQuote(configDir);
+  const environment = Object.entries({...profileEnv, AZURE_CONFIG_DIR: configDir, ...loginEnv})
+    .map(([key, value]) => `${key}=${shellQuote(value)}`).join(' ');
+  const args = tenantLoginArgs(tenantId, true).map(shellQuote).join(' ');
+  return `test -d ${dir} && ${environment} ${shellQuote(path)} ${args}`;
 }
 
 function shellQuote(value: string) {
