@@ -88,6 +88,7 @@ export function apply(ctx: Context, config: LiveConfig): void {
     scope.effect(() => {
       const routes = [
         route('status', account.status),
+        route('refresh', request => account.refresh(request.signal)),
         route('connect', () => account.change({kind: 'connect'})),
         route('login', account.startLogin),
         route('cancel-login', account.cancelLogin),

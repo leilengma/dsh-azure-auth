@@ -39,6 +39,8 @@ const loginGuidance: Record<LoginProblem, string> = {
 
 class PanelRequestError extends Error {}
 
+const changeSuperseded = 'Another Azure Account change took precedence. Choose Refresh to see the current connection.';
+
 async function request(action: AccountAction, options?: {path?: string; signal?: AbortSignal}): Promise<AccountStatus> {
   const response = await fetch(`${accountApi}/${action}`, {
     method: accountMethods[action],
@@ -51,17 +53,25 @@ async function request(action: AccountAction, options?: {path?: string; signal?:
   if (!response.ok) {
     throw new PanelRequestError(response.status === 503 ? settingsUnavailable
       : response.status === 400 ? 'Enter an absolute path to the executable, or leave it blank.'
-      : response.status === 409 ? 'Another Azure Account change took precedence. Check Azure CLI to see the current connection.'
+      : response.status === 409 ? changeSuperseded
       : 'Could not reach Azure Account. Check that the plugin is enabled, then try again.');
   }
-  return response.json();
+  const status: AccountStatus = await response.json();
+  if (action === 'refresh' && status.inventory) {
+    // The host may have ended the session while this response was in transit.
+    const current = await request('status', {signal: options?.signal});
+    if (!status.connectionId || status.connectionId !== current.connectionId) {
+      throw new PanelRequestError(changeSuperseded);
+    }
+  }
+  return status;
 }
 
 function AccountPanel() {
   const [status, setStatus] = useState<AccountStatus>();
   const [path, setPath] = useState('');
   const [error, setError] = useState('');
-  const [action, setAction] = useState<AccountAction | undefined>('status');
+  const [action, setAction] = useState<AccountAction | undefined>('refresh');
   const polling = !action && status?.signingIn === true;
 
   function update(next: AccountStatus) {
@@ -71,7 +81,7 @@ function AccountPanel() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void request('status', {signal: controller.signal}).then(next => {
+    void request('refresh', {signal: controller.signal}).then(next => {
       if (!controller.signal.aborted) update(next);
     }, error => {
       if (!controller.signal.aborted) setError(error instanceof PanelRequestError ? error.message
@@ -89,7 +99,7 @@ function AccountPanel() {
     function poll() {
       timer = setTimeout(async () => {
         try {
-          const next = await request('status', {signal: controller.signal});
+          const next = await request('refresh', {signal: controller.signal});
           if (controller.signal.aborted) return;
           update(next);
           setError('');
@@ -110,7 +120,8 @@ function AccountPanel() {
     setError('');
     try {
       const next = await request(nextAction, nextAction === 'az-path' ? {path} : undefined);
-      update(next);
+      update(next.connected && (nextAction === 'connect' || nextAction === 'check-terminal-login')
+        ? await request('refresh') : next);
     } catch (error) {
       // Do not continue to show an old connection after a failed change.
       setStatus(undefined);
@@ -158,9 +169,23 @@ function AccountPanel() {
       signingIn ? h('button', {type: 'button', disabled: busy, onClick: () => void run('cancel-login')}, 'Cancel sign-in')
         : status?.cli === 'signed-out' && h('button', {type: 'button', disabled: blocked || !writable || dirty, onClick: () => void run('login')}, 'Sign in'),
       ' ', h('button', {type: 'button', disabled: blocked || !writable || !status?.wantsConnection, onClick: () => void run('disconnect')}, 'Disconnect'),
-      ' ', h('button', {type: 'button', disabled: busy, onClick: () => void run('status')}, 'Check Azure CLI'),
+      ' ', h('button', {type: 'button', disabled: busy, onClick: () => void run('refresh')}, 'Refresh'),
     ),
     h('p', null, 'Disconnect ends the connection for every Consumer. It does not sign you out of Azure CLI or change your default subscription.'),
+    !busy && status?.inventoryUnavailable && h('p', {role: 'alert'},
+      'Could not read subscriptions. Check az account list --all on the Harness host, then choose Refresh.'),
+    !busy && status?.inventory && h('section', {'aria-label': 'Tenant inventory'},
+      h('h2', null, 'Tenant inventory'),
+      status.inventory.length === 0 ? h('p', null, 'No enabled Azure public-cloud subscriptions found.')
+        : h('ul', null, status.inventory.map(tenant => h('li', {key: tenant.tenantId},
+          h('code', null, tenant.tenantId),
+          h('ul', null, tenant.subscriptions.map(subscription => h('li', {key: subscription.subscriptionId},
+            subscription.subscriptionName && h('span', null, subscription.subscriptionName),
+            subscription.subscriptionName && ' ',
+            h('code', null, subscription.subscriptionId),
+          ))),
+        ))),
+    ),
   );
 }
 

@@ -1,6 +1,6 @@
 # Azure Auth contract (v1)
 
-**Status:** v1 TypeScript surface, CLI connection lifecycle, and primary sign-in are available in the local release candidate; inventory, tokens, and tenant recovery are specified below but not yet implemented · **Owner:** `dsh-azure-auth` · **First Consumer:** `dsh-foundry-bridge`
+**Status:** v1 TypeScript surface, CLI connection lifecycle, and primary sign-in, and tenant inventory are available in the local release candidate; tokens and tenant recovery are specified below but not yet implemented · **Owner:** `dsh-azure-auth` · **First Consumer:** `dsh-foundry-bridge`
 **Decisions:** [ADR-0001](adr/0001-shared-azure-connection-plugin.md) · **Terms:** [GLOSSARY](../GLOSSARY.md)
 
 This document defines how a **Consumer** plugin gets Azure credentials from `dsh-azure-auth`. It is the only interface between the plugins. Anything not written here is internal to `dsh-azure-auth` and can change without notice.
@@ -143,7 +143,7 @@ declare module '@deepseek-ai/cordis' {
 ### Sessions
 
 - `current()` is synchronous and returns a session only when the connection is enabled and the CLI's account was verified. It returns `undefined` on first use, after Disconnect, while signed out, during sign-in, and before the first verification after startup.
-- A session belongs to one CLI path and one signed-in account. `id` changes whenever either changes.
+- A session belongs to one CLI path and one verified CLI account. `id` changes when either changes. This release identifies the account by the normalized username reported by the Azure public-cloud CLI. The CLI subscription cache does not expose a stable Entra principal ID, so a replacement account with the same username cannot be distinguished. The selected subscription and its home tenant do not identify the user.
 - When the provider notices that the CLI now has a different signed-in account, it ends the old session and, if the new account is signed in, opens a new one. It then emits `connection-changed` once.
 
 ### Tokens
@@ -158,8 +158,9 @@ declare module '@deepseek-ai/cordis' {
 
 ### Inventory
 
-- Each call runs `az account list --all` and verifies the session account before and after. Only `Enabled` subscriptions in `AzureCloud` are returned. Tenant and subscription IDs are lower-case.
-- The provider never changes the CLI's default subscription and never calls `az logout`.
+- Each call runs `az account list --all` and verifies the session account before and after. Only `Enabled` subscriptions in `AzureCloud` for the verified CLI user are returned. Tenant and subscription IDs are lower-case GUIDs.
+- If the connection ends during the read, the call rejects with `session-ended`; it never returns the old inventory. A caller can cancel its own read without ending the session.
+- Azure Account **Refresh** rechecks the account and reads the CLI's current inventory. It does not start sign-in, force an Azure-side subscription sync, or change the CLI's default subscription. The provider never calls `az logout`.
 
 ### Events
 

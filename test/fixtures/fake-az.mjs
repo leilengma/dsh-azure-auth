@@ -16,7 +16,7 @@ switch (args.join(' ')) {
     console.log('azure-cli 2.80.0')
     break
   case 'account show --output json --only-show-errors': {
-    const {name, subscription, slow, id} = account
+    const {name, subscription, slow, id, homeTenantId} = account
     if (slow) {
       const child = spawn(process.execPath, ['-e', `
         const {existsSync, writeFileSync} = require('node:fs');
@@ -36,12 +36,13 @@ switch (args.join(' ')) {
       process.exitCode = 1
     } else {
       console.log(JSON.stringify({
-        user: {name, type: 'user'}, id: subscription, tenantId: id, environmentName: 'AzureCloud',
+        user: {name, type: 'user'}, id: subscription, tenantId: id, homeTenantId, environmentName: 'AzureCloud',
       }))
     }
     break
   }
   case 'account list --all --output json --only-show-errors':
+    while (account.listGate && !existsSync(account.listGate)) await delay(20)
     console.log(JSON.stringify(account.subscriptions ?? []))
     break
   case 'login --output none':

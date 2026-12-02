@@ -47,7 +47,9 @@ async function pack(root, plugin, { providerPack, insertProvider = false, releas
     },
     files: ['host.mjs', 'client.js', 'cordis.patch.yml'],
     dependencies: isProvider ? { '@deepseek-ai/schemastery': '3.19.0' } : { [provider.name]: `file:${providerPack}` },
-    ...(releaseConsumer && { devDependencies: { '@deepseek-ai/cordis': '4.1.0', '@deepseek-ai/cordis-plugin-loader': '1.1.0', '@types/node': '22.19.1' } }),
+    ...(releaseConsumer && { devDependencies: { '@deepseek-ai/cordis': '4.1.0', '@deepseek-ai/cordis-plugin-loader': '1.1.0',
+      '@deepseek-ai/dsh-client-connection': '0.2.2-rc.5', '@deepseek-ai/dsh-typert-protocol': '0.2.2-rc.5',
+      '@types/node': '22.19.1' } }),
   }))
   const entries = insertProvider ? [provider, plugin] : [plugin]
   await writeFile(join(dir, 'cordis.patch.yml'), '- insert:\n' + entries.map(({ id, name }) =>
@@ -229,7 +231,7 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
   const button = (page, name) => page.getByRole('button', {name, exact: true})
   const panelState = (page, connected) => page.getByText(`Azure account ${connected ? 'connected' : 'not connected'}.`, {exact: true}).waitFor()
   const api = (page, action) => page.evaluate(async action => {
-    const response = await fetch(`/api/azure-auth/${action}`, {method: action === 'status' ? 'GET' : 'POST'})
+    const response = await fetch(`/api/azure-auth/${action}`, {method: ['status', 'refresh'].includes(action) ? 'GET' : 'POST'})
     return {status: response.status, text: await response.text()}
   }, action)
   async function sharedSession(previous) {
@@ -261,16 +263,16 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
     await button(page, 'Connect').waitFor()
     await page.getByText(/Selected CLI:/).waitFor()
     await page.getByText('Disconnect ends the connection for every Consumer. It does not sign you out of Azure CLI or change your default subscription.').waitFor()
-    const unavailableStatus = '**/api/azure-auth/status'
+    const unavailableStatus = '**/api/azure-auth/refresh'
     await page.route(unavailableStatus, route => route.fulfill({status: 503, json: {error: 'settings-unavailable'}}))
-    await button(page, 'Check Azure CLI').click()
+    await button(page, 'Refresh').click()
     await page.getByRole('alert').filter({hasText: /check that the Harness profile is writable/i}).waitFor()
     assert.equal(await button(page, 'Connect').isDisabled(), true)
     await page.unroute(unavailableStatus)
-    await button(page, 'Check Azure CLI').click()
+    await button(page, 'Refresh').click()
     await page.getByText(/Selected CLI:/).waitFor()
     await account(undefined)
-    await button(page, 'Check Azure CLI').click()
+    await button(page, 'Refresh').click()
     await page.getByText(/Azure CLI is signed out/).waitFor()
     await account('private-primary@example.invalid')
     await panelState(page, false)
@@ -321,7 +323,7 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
     await ended(primary, secondary)
     await account(undefined)
     await ended(secondary)
-    await button(connectedPage, 'Check Azure CLI').click()
+    await button(connectedPage, 'Refresh').click()
     await connectedPage.getByText(/Azure CLI is signed out/).waitFor()
     await account('private-primary@example.invalid')
     await button(connectedPage, 'Connect').click()
@@ -351,7 +353,7 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
     await connectedPage.getByText(/configured Azure CLI path is not executable/).waitFor()
     assert.ok(!(await p.journal()).some(row => row.sessionId), 'no session for an unavailable persisted executable')
     await rename(`${fallback}.hidden`, fallback)
-    await button(connectedPage, 'Check Azure CLI').click()
+    await button(connectedPage, 'Refresh').click()
     await panelState(connectedPage, true)
     const restarted = await sharedSession(reloaded)
 
@@ -388,7 +390,7 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
         'the slow account result cannot revive the connection')
     }
     assert.match(await p.patch(), /connection: disconnected/)
-    assert.ok((await commands()).every(row => row.args[0] === '--version' || row.args.slice(0, 2).join(' ') === 'account show'))
+    assert.ok((await commands()).every(row => row.args[0] === '--version' || ['account show', 'account list'].includes(row.args.slice(0, 2).join(' '))))
     await p.stop()
     connectedPage = await p.start()
     await open(connectedPage, provider)
@@ -403,7 +405,7 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
         name: 'private-interactive@example.invalid', subscription: 'private-subscription', id: 'private-tenant',
         slow: {gate: verificationGate, marker: join(root, 'verified-login')},
       }}}))
-      await button(page, 'Check Azure CLI').click()
+      await button(page, 'Refresh').click()
       await page.getByText(/Azure CLI is signed out/).waitFor()
       assert.equal((await fetch(new URL('/api/azure-auth/login', page.url()), {method: 'POST'})).status, 401)
       await button(page, 'Sign in').click()
@@ -421,7 +423,7 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
       const signedIn = await sharedSession()
       assert.match(await p.patch(), /connection: enabled/)
       await account(undefined)
-      await button(page, 'Check Azure CLI').click()
+      await button(page, 'Refresh').click()
       await panelState(page, false)
       await ended(signedIn)
     })
@@ -501,6 +503,117 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
       await button(page, 'Disconnect').click()
       await panelState(page, false)
       await ended(signedIn)
+    })
+
+    await t.test('Refresh replaces the displayed inventory and discards a read across account changes', async () => {
+      const page = connectedPage
+      const tenantId = 'AAAAAAAA-0000-0000-0000-000000000001'
+      const subscription = (id, name, extra) => ({
+        id, tenantId, name, state: 'Enabled', cloudName: 'AzureCloud',
+        user: {name: 'private-primary@example.invalid', type: 'user'}, ...extra,
+      })
+      const first = subscription('BBBBBBBB-0000-0000-0000-000000000002', 'First subscription')
+      const latest = subscription('CCCCCCCC-0000-0000-0000-000000000003', 'Latest subscription')
+      async function setInventory(subscriptions, extra) {
+        await writeFile(`${fakeAccount}.next`, JSON.stringify({
+          name: 'private-primary@example.invalid', id: tenantId, subscription: first.id, subscriptions, ...extra,
+        }))
+        await rename(`${fakeAccount}.next`, fakeAccount)
+      }
+      const readConsumer = () => page.evaluate(async id => {
+        const response = await fetch(`/api/test-consumer-inventory/${id}`)
+        if (!response.ok) throw new Error(`Consumer inventory returned ${response.status}`)
+        return response.json()
+      }, consumerB.id)
+      assert.equal((await fetch(new URL('/api/azure-auth/refresh', page.url()))).status, 401)
+      await setInventory([first])
+      await button(page, 'Connect').click()
+      await page.getByText('First subscription', {exact: true}).waitFor()
+      const firstConsumerRead = await readConsumer()
+      assert.equal(firstConsumerRead.inventory[0].subscriptions[0].subscriptionId, first.id.toLowerCase())
+      const saved = await p.patch()
+      const before = (await commands()).length
+      await setInventory([latest,
+        subscription(first.id, 'Disabled subscription', {state: 'Disabled'}),
+        subscription(first.id, 'Other cloud', {cloudName: 'AzureChinaCloud'}),
+      ])
+      await button(page, 'Refresh').click()
+      await page.getByText('Latest subscription', {exact: true}).waitFor()
+      await page.getByText(tenantId.toLowerCase(), {exact: true}).waitFor()
+      const latestConsumerRead = await readConsumer()
+      assert.equal(latestConsumerRead.sessionId, firstConsumerRead.sessionId)
+      assert.deepEqual(latestConsumerRead.inventory, [{tenantId: tenantId.toLowerCase(), subscriptions: [
+        {subscriptionId: latest.id.toLowerCase(), subscriptionName: latest.name},
+      ]}])
+      for (const hidden of ['First subscription', 'Disabled subscription', 'Other cloud']) {
+        assert.equal(await page.getByText(hidden, {exact: true}).count(), 0)
+      }
+      assert.equal(await p.patch(), saved)
+      assert.equal(JSON.parse(await readFile(fakeAccount, 'utf8')).subscription, first.id)
+      const readCommands = (await commands()).slice(before).filter(row => row.args[0] !== '--version')
+        .map(row => row.args.slice(0, 2).join(' '))
+      const list = readCommands.indexOf('account list')
+      assert.ok(list > 0 && readCommands[list - 1] === 'account show' && readCommands[list + 1] === 'account show')
+      assert.ok(readCommands.every(command => ['account show', 'account list'].includes(command)))
+      assert.ok((await commands()).slice(before).filter(row => row.args[1] === 'list')
+        .every(row => row.args.join(' ') === 'account list --all --output json --only-show-errors'))
+
+      const gate = join(root, 'finish-panel-list')
+      await setInventory([first], {listGate: gate})
+      const beforeSwitch = (await commands()).length
+      await button(page, 'Refresh').click()
+      await waitFor('panel did not begin reading subscriptions', async () =>
+        (await commands()).slice(beforeSwitch).some(row => row.args[1] === 'list'))
+      await page.getByText('Latest subscription', {exact: true}).waitFor({state: 'hidden'})
+      await setInventory([], {name: 'private-secondary@example.invalid'})
+      await writeFile(gate, '')
+      await page.getByRole('alert').filter({hasText: /Another Azure Account change/}).waitFor()
+      assert.equal(await page.getByText('First subscription', {exact: true}).count(), 0)
+      assert.equal(await page.getByText('Latest subscription', {exact: true}).count(), 0)
+
+      await setInventory([latest])
+      await button(page, 'Refresh').click()
+      await page.getByText('Latest subscription', {exact: true}).waitFor()
+      await setInventory([first], {listGate: join(root, 'never-release-panel-list')})
+      const beforeDisconnect = (await commands()).length
+      await button(page, 'Refresh').click()
+      await waitFor('second panel read did not start', async () =>
+        (await commands()).slice(beforeDisconnect).some(row => row.args[1] === 'list'))
+      assert.equal(JSON.parse((await api(page, 'disconnect')).text).connected, false)
+      await page.getByRole('alert').filter({hasText: /Another Azure Account change/}).waitFor()
+      assert.equal(await page.getByText('First subscription', {exact: true}).count(), 0)
+      assert.equal(await page.getByText('Latest subscription', {exact: true}).count(), 0)
+
+      await setInventory([latest])
+      await button(page, 'Refresh').click()
+      await button(page, 'Connect').click()
+      await page.getByText('Latest subscription', {exact: true}).waitFor()
+      await setInventory([first])
+      const refreshUrl = '**/api/azure-auth/refresh'
+      const received = Promise.withResolvers()
+      const release = Promise.withResolvers()
+      await page.route(refreshUrl, async route => {
+        try {
+          const response = await route.fetch()
+          assert.equal(response.status(), 200)
+          received.resolve()
+          await release.promise
+          await route.fulfill({response})
+        } catch (error) {
+          received.reject(error)
+          await route.abort().catch(() => {})
+        }
+      })
+      try {
+        await button(page, 'Refresh').click()
+        await received.promise
+        assert.equal(JSON.parse((await api(page, 'disconnect')).text).connected, false)
+      } finally {
+        release.resolve()
+        await page.unrouteAll({behavior: 'wait'})
+      }
+      await page.getByRole('alert').filter({hasText: /Another Azure Account change/}).waitFor({timeout: 5000})
+      assert.equal(await page.getByText('First subscription', {exact: true}).count(), 0)
     })
   } finally {
     await p.stop()

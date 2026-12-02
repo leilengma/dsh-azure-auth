@@ -1,6 +1,7 @@
 import {appendFileSync} from 'node:fs';
 import type {Context} from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/cordis-plugin-loader';
+import type {} from '@deepseek-ai/dsh-client-connection';
 import {
   AZURE_AUTH_CONTRACT_VERSION,
   AZURE_AUTH_SERVICE,
@@ -31,6 +32,18 @@ export function apply(ctx: Context): void {
     }, {prepend: consumer === process.env.AZURE_AUTH_FAILING_CONSUMER});
     scope.on('azure-auth/tenant-recovered', (sessionId, tenantId) => {
       record({event: 'tenant-recovered', sessionId: sessionId.toUpperCase(), tenantId: tenantId.toUpperCase()});
+    });
+    scope.inject(['connection'], web => {
+      web.effect(() => web.connection.fetch.register({
+        path: `/api/test-consumer-inventory/${consumer}`,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        async fetch(request) {
+          const session = service.current();
+          if (!session) return new Response(null, {status: 409});
+          return Response.json({sessionId: session.id, inventory: await session.inventory(request.signal)});
+        },
+      }));
     });
     const initial = service.current();
     observe(initial);

@@ -4,6 +4,7 @@ import {constants} from 'node:fs';
 import {access, stat} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {delimiter, isAbsolute, join, resolve} from 'node:path';
+import type {AzureSubscription, AzureTenant} from './contract.js';
 import type {LoginProblem} from './panel-state.js';
 
 const commonPaths = ['/opt/homebrew/bin/az', '/usr/local/bin/az', '/usr/bin/az', '/bin/az'];
@@ -124,7 +125,16 @@ export async function inspectCli(configured: string, signal: AbortSignal): Promi
   return checkAccount({path, version}, signal);
 }
 
-async function checkAccount({path, version}: CliExecutable, signal: AbortSignal): Promise<CliCheck> {
+function parseCliUser(user: unknown) {
+  if (!user || typeof user !== 'object' || !('type' in user)
+    || !('name' in user) || typeof user.name !== 'string' || !user.name.trim()) return undefined;
+  // The CLI subscription cache exposes a username, not an Entra principal ID.
+  const identity = user.type === 'user'
+    ? createHash('sha256').update(user.name.trim().toLowerCase()).digest('hex') : undefined;
+  return {identity};
+}
+
+export async function checkAccount({path, version}: CliExecutable, signal: AbortSignal): Promise<CliCheck> {
   const account = await run(path, accountArgs, signal);
   if (account.kind !== 'exited' || account.code === null) return {kind: 'cli-error'};
   if (account.code !== 0) {
@@ -135,19 +145,47 @@ async function checkAccount({path, version}: CliExecutable, signal: AbortSignal)
     const value: unknown = JSON.parse(account.stdout);
     if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string' || !value.id
       || !('tenantId' in value) || typeof value.tenantId !== 'string' || !value.tenantId
-      || !('user' in value) || !value.user || typeof value.user !== 'object'
-      || !('name' in value.user) || typeof value.user.name !== 'string' || !value.user.name.trim()
-      || !('type' in value.user) || !('environmentName' in value)) return {kind: 'cli-error'};
-    if (value.user.type !== 'user' || value.environmentName !== 'AzureCloud') return {kind: 'unsupported-account'};
-    const homeTenant = 'homeTenantId' in value && typeof value.homeTenantId === 'string' ? value.homeTenantId.toLowerCase() : '';
-    // Do not bind the session to the selected subscription or its tenant.
-    const identity = createHash('sha256').update(JSON.stringify([
-      value.user.name.trim().toLowerCase(), homeTenant,
-    ])).digest('hex');
-    return {kind: 'verified', path, version, identity};
+      || !('user' in value) || !('environmentName' in value)) return {kind: 'cli-error'};
+    const user = parseCliUser(value.user);
+    if (!user) return {kind: 'cli-error'};
+    // The CLI's homeTenantId also describes the subscription, not the user.
+    const identity = value.environmentName === 'AzureCloud' && user.identity;
+    return identity ? {kind: 'verified', path, version, identity} : {kind: 'unsupported-account'};
   } catch {
     return {kind: 'cli-error'};
   }
+}
+
+function guid(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase() : undefined;
+}
+
+export async function listInventory(path: string, identity: string, signal: AbortSignal): Promise<AzureTenant[] | undefined> {
+  const result = await run(path, listArgs, signal);
+  if (result.kind !== 'exited' || result.code !== 0) return undefined;
+  let rows: unknown;
+  try { rows = JSON.parse(result.stdout); } catch { return undefined; }
+  if (!Array.isArray(rows)) return undefined;
+  const tenants = new Map<string, Map<string, AzureSubscription>>();
+  for (const row of rows as unknown[]) {
+    if (!row || typeof row !== 'object' || !('state' in row) || row.state !== 'Enabled'
+      || !('cloudName' in row) || row.cloudName !== 'AzureCloud'
+      || !('user' in row) || parseCliUser(row.user)?.identity !== identity) continue;
+    const tenantId = 'tenantId' in row && guid(row.tenantId);
+    const subscriptionId = 'id' in row && guid(row.id);
+    const name = 'name' in row && typeof row.name === 'string' ? row.name : undefined;
+    if (!tenantId || !subscriptionId) continue;
+    // Azure CLI can represent tenant-only logins as synthetic subscriptions.
+    if (subscriptionId === tenantId && name === 'N/A(tenant level account)') continue;
+    let subscriptions = tenants.get(tenantId);
+    if (!subscriptions) tenants.set(tenantId, subscriptions = new Map());
+    if (!subscriptions.has(subscriptionId)) subscriptions.set(subscriptionId, {
+      subscriptionId,
+      ...(name?.trim() && {subscriptionName: name}),
+    });
+  }
+  return Array.from(tenants, ([tenantId, subscriptions]) => ({tenantId, subscriptions: [...subscriptions.values()]}));
 }
 
 export async function loginCli(configured: string, signal: AbortSignal): Promise<{cli: CliCheck; problem?: LoginProblem}> {
