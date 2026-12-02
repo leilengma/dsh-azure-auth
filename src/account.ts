@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
-import {inspectCli, loginCli, terminalLoginCommand, type CliCheck} from './cli.js';
-import {AZURE_AUTH_CONTRACT_VERSION, type AzureAuthErrorCode, type AzureSession} from './contract.js';
+import {checkAccount, inspectCli, listInventory, loginCli, terminalLoginCommand, type CliCheck} from './cli.js';
+import {AZURE_AUTH_CONTRACT_VERSION, isAzureAuthError, type AzureAuthErrorCode, type AzureSession} from './contract.js';
 import type {AccountStatus, LoginProblem} from './panel-state.js';
 
 export interface AccountSettings {
@@ -25,23 +25,7 @@ function sessionError(code: AzureAuthErrorCode, message: string) {
   return Object.assign(new Error(message), {name: 'AzureAuthError', code});
 }
 
-function createSession() {
-  const lifetime = new AbortController();
-  const ended = sessionError('session-ended', 'The Azure connection has ended.');
-  const unavailable = async (signal: AbortSignal): Promise<never> => {
-    lifetime.signal.throwIfAborted();
-    signal.throwIfAborted();
-    throw sessionError('cli-error', 'This Azure Account release does not provide inventory or tokens.');
-  };
-  const session: AzureSession = Object.freeze({
-    id: randomUUID(),
-    signal: lifetime.signal,
-    inventory: unavailable,
-    getToken: (_tenantId: string, _resource: string, signal: AbortSignal) => unavailable(signal),
-    invalidateToken: () => {},
-  });
-  return {session, end: () => lifetime.abort(ended)};
-}
+type VerifiedCli = Extract<CliCheck, {kind: 'verified'}>;
 
 export function createAccount(options: AccountOptions) {
   let settings = options.read();
@@ -55,20 +39,63 @@ export function createAccount(options: AccountOptions) {
   let persisting = false;
   let disposed = false;
 
-  function publish(result?: Extract<CliCheck, {kind: 'verified'}>) {
+  function createSession(cli: VerifiedCli) {
+    const lifetime = new AbortController();
+    const ended = sessionError('session-ended', 'The Azure connection has ended.');
+    const session: AzureSession = Object.freeze<AzureSession>({
+      id: randomUUID(),
+      signal: lifetime.signal,
+      async inventory(caller) {
+        sync();
+        lifetime.signal.throwIfAborted();
+        const signal = AbortSignal.any([lifetime.signal, caller]);
+        async function verify() {
+          const result = await checkAccount(cli, signal);
+          sync();
+          signal.throwIfAborted();
+          // An overlapping status check may have sampled a different account
+          // even when this newer verification confirms the existing session.
+          if (check) invalidateCheck();
+          if (result.kind !== 'verified' || result.identity !== cli.identity) {
+            publish(result.kind === 'verified' ? result : undefined);
+            throw ended;
+          }
+        }
+        await verify();
+        const inventory = await listInventory(cli.path, cli.identity, signal);
+        await verify();
+        signal.throwIfAborted();
+        if (!inventory) throw sessionError('cli-error', 'Could not read the Azure CLI subscription inventory.');
+        return inventory;
+      },
+      async getToken(_tenantId, _resource, signal) {
+        lifetime.signal.throwIfAborted();
+        signal.throwIfAborted();
+        throw sessionError('cli-error', 'This Azure Account release does not provide tokens.');
+      },
+      invalidateToken: () => {},
+    });
+    return {session, end: () => lifetime.abort(ended)};
+  }
+
+  function publish(result?: VerifiedCli) {
     if (result ? active?.path === result.path && active.identity === result.identity : !active) return;
     const previous = active;
-    const next = result && {...createSession(), path: result.path, identity: result.identity};
+    const next = result && {...createSession(result), path: result.path, identity: result.identity};
     active = next;
     previous?.end();
     // Abort listeners can run synchronously and initiate another transition.
     if (active === next) options.changed(next?.session);
   }
 
-  function retire() {
+  function invalidateCheck() {
     generation.abort();
     generation = new AbortController();
     check = undefined;
+  }
+
+  function retire() {
+    invalidateCheck();
     signIn = undefined;
     publish();
   }
@@ -113,10 +140,27 @@ export function createAccount(options: AccountOptions) {
     throw new SettingsUnavailable();
   }
 
+  async function refresh(signal: AbortSignal): Promise<AccountStatus> {
+    const next = await status();
+    const session = active?.session;
+    if (!next.connected) return next;
+    if (!session || session.id !== next.connectionId) throw new ChangeSuperseded();
+    try {
+      const inventory = await session.inventory(signal);
+      if (active?.session !== session) throw new ChangeSuperseded();
+      return {...next, inventory};
+    } catch (error) {
+      if (active?.session !== session) throw new ChangeSuperseded();
+      if (isAzureAuthError(error) && error.code === 'cli-error') return {...next, inventoryUnavailable: true};
+      throw error;
+    }
+  }
+
   function view(result?: CliCheck): AccountStatus {
     return {
       azPath: settings.azPath,
       connected: active !== undefined,
+      ...(active && {connectionId: active.session.id}),
       wantsConnection: enabled,
       writable: options.writable(),
       cli: result?.kind === 'verified' ? 'ready' : result?.kind ?? 'signed-out',
@@ -219,6 +263,7 @@ export function createAccount(options: AccountOptions) {
   return {
     service: {contractVersion: AZURE_AUTH_CONTRACT_VERSION, current: () => active?.session},
     status,
+    refresh,
     change,
     startLogin,
     cancelLogin,
