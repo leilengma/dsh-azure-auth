@@ -31,7 +31,10 @@ switch (args.join(' ')) {
       `, slow.gate, slow.marker], {stdio: 'ignore'});
       await once(child, 'exit');
     }
-    if (!name) {
+    if (account.showError) {
+      console.error(account.showError)
+      process.exitCode = 2
+    } else if (!name) {
       console.error("ERROR: Please run 'az login' to setup account.")
       process.exitCode = 1
     } else {
@@ -61,6 +64,21 @@ switch (args.join(' ')) {
     writeFileSync(accountFile, JSON.stringify(login.result))
     break
   }
-  default:
-    process.exitCode = 2
+  default: {
+    const [, command, tenantFlag, tenant, resourceFlag, resource, ...flags] = args
+    if (args[0] !== 'account' || command !== 'get-access-token' || tenantFlag !== '--tenant'
+      || resourceFlag !== '--resource' || flags.join(' ') !== '--output json --only-show-errors') {
+      process.exitCode = 2
+      break
+    }
+    const {value = 'synthetic-bearer', ttl = 3600, stderr, output = {}, gate} = account.token ?? {}
+    while (gate && !existsSync(gate)) await delay(20)
+    if (stderr) {
+      console.error(stderr)
+      process.exitCode = 1
+    } else {
+      console.log(JSON.stringify({accessToken: value, tokenType: 'Bearer', tenant, resource,
+        expires_on: Math.floor(Date.now() / 1000) + ttl, ...output}))
+    }
+  }
 }

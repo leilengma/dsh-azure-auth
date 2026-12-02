@@ -90,7 +90,7 @@ async function profile(t, root, browser, name, extraEnv = {}) {
   const bootEnv = { ...env, ...extraEnv, DSH_HOME: home, AZURE_AUTH_SPIKE_LOG: log }
   await mkdir(workspace, { recursive: true })
   await writeFile(log, '')
-  let server, context
+  let server, context, output
 
   async function stop() {
     const child = server
@@ -116,23 +116,20 @@ async function profile(t, root, browser, name, extraEnv = {}) {
     server = spawn(dsh, ['web', '--no-open', '--host', '127.0.0.1', '--port', '0'], {
       env: { ...bootEnv, AZURE_AUTH_SPIKE_SEED: seed ?? '' }, stdio: ['ignore', 'pipe', 'pipe'],
     })
-    let output = '', spawnError
+    output = ''
+    let spawnError
     server.once('error', error => { spawnError = error })
     const onData = chunk => { output += chunk }
     server.stdout.setEncoding('utf8').on('data', onData)
     server.stderr.setEncoding('utf8').on('data', onData)
     let url
-    try {
-      url = await waitFor('Harness web did not start', () => {
-        if (spawnError) throw spawnError
-        assert.equal(server.exitCode ?? server.signalCode, null, output.replace(/token=\S+/g, 'token=[redacted]'))
-        const address = /^dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=\S+)\r?$/m.exec(output)?.[1]
-        return address && new URL(address)
-      })
-    } finally {
-      server.stdout.off('data', onData).resume()
-      server.stderr.off('data', onData).resume()
-    }
+    url = await waitFor('Harness web did not start', () => {
+      if (spawnError) throw spawnError
+      assert.equal(server.exitCode ?? server.signalCode, null, output.replace(/token=\S+/g, 'token=[redacted]'))
+      const address = /^dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=\S+)\r?$/m.exec(output)?.[1]
+      return address && new URL(address)
+    })
+    output = '' // Do not retain the Harness bootstrap URL after authentication setup.
     context = await browser.newContext()
     await context.route('**/*', route => new URL(route.request().url()).origin === url.origin ? route.continue() : route.abort())
     const page = await context.newPage()
@@ -167,6 +164,7 @@ async function profile(t, root, browser, name, extraEnv = {}) {
       await rename(`${patch}.next`, patch)
     },
     patch: () => readFile(patch, 'utf8'),
+    outputContains: text => output.includes(text),
     start,
     stop,
   }
@@ -614,6 +612,50 @@ test('packed release candidate connects one Azure account for two v1 Consumers',
       }
       await page.getByRole('alert').filter({hasText: /Another Azure Account change/}).waitFor({timeout: 5000})
       assert.equal(await page.getByText('First subscription', {exact: true}).count(), 0)
+    })
+
+    await t.test('both Consumers share host credentials without exposing CLI output', async () => {
+      const page = connectedPage
+      const tenant = 'aaaaaaaa-0000-0000-0000-000000000001'
+      const bearer = 'private-test-bearer'
+      const rawError = 'private-test-cli-error'
+      const setToken = async token => {
+        await writeFile(`${fakeAccount}.next`, JSON.stringify({
+          name: 'private-primary@example.invalid', id: tenant, subscription: tenant, token,
+        }))
+        await rename(`${fakeAccount}.next`, fakeAccount)
+      }
+      const requestTokens = (consumers, resource) => page.evaluate(async ({consumers, tenant, resource}) =>
+        Promise.all(consumers.map(async ({id}) => {
+          const response = await fetch(`/api/test-consumer-credentials/${id}?tenant=${tenant}&resource=${resource}`)
+          return {status: response.status, text: await response.text()}
+        })), {consumers, tenant, resource})
+
+      await setToken({value: bearer})
+      assert.equal(JSON.parse((await api(page, 'connect')).text).connected, true)
+      const saved = await p.patch()
+      const acquireCount = async () => (await commands()).filter(row => row.args[1] === 'get-access-token').length
+      const before = await acquireCount()
+      assert.deepEqual(await requestTokens([consumerA, consumerB], 'arm'), [
+        {status: 204, text: ''}, {status: 204, text: ''},
+      ])
+      assert.equal(await acquireCount(), before + 1)
+      assert.deepEqual(await requestTokens([consumerB], 'cognitive-services'), [{status: 204, text: ''}])
+      assert.equal(await acquireCount(), before + 2)
+
+      // End that session so the next Consumer request goes to the CLI again.
+      await api(page, 'disconnect')
+      await setToken({stderr: `AADSTS50076: ${rawError}`})
+      assert.equal(JSON.parse((await api(page, 'connect')).text).connected, true)
+      assert.deepEqual(await requestTokens([consumerA], 'arm'), [{status: 502, text: '{"code":"reauth-required"}'}])
+      const accountResponses = (await api(page, 'status')).text + (await api(page, 'refresh')).text
+      const journal = JSON.stringify(await p.journal())
+      const patch = await p.patch()
+      assert.equal(patch, saved)
+      for (const secret of [bearer, rawError]) {
+        assert.ok(!accountResponses.includes(secret) && !journal.includes(secret) && !patch.includes(secret))
+        assert.ok(!p.outputContains(secret), 'Harness output must not contain credentials')
+      }
     })
   } finally {
     await p.stop()
